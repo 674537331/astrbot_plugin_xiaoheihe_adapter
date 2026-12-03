@@ -6,9 +6,15 @@
 [![CodeQL](https://github.com/674537331/astrbot_plugin_xiaoheihe_adapter/actions/workflows/codeql.yml/badge.svg)](https://github.com/674537331/astrbot_plugin_xiaoheihe_adapter/actions/workflows/codeql.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-当前版本：**v1.3.6**
+当前版本：**v1.3.7**
 
 小黑盒通知会转换为 `AstrBotMessage`，通过 `commit_event()` 进入 AstrBot 原生事件队列。模型、人格、会话历史、记忆、Agent、MCP、Skills、Web Search 和已授权工具仍由 AstrBot 负责；本插件负责小黑盒平台接入、上下文构建、图片预处理、幂等发送与主动浏览。
+
+## v1.3.7 重点
+
+- 适配 AstrBot 4.30 的 Agent Runtime 重构：区分旧版与新版的包级契约检查，验证等待钩子、输入收集、Agent 构建与请求钩子的新路径。
+- CI 固定检查 AstrBot 4.24.2、4.26.2、4.29.4、4.30.2 和最新稳定版，并在完整 4.30.2 宿主依赖下执行插件导入及依赖一致性检查。
+- 保留原有图片预处理、会话标识、工具调用与幂等评论逻辑；无需数据库迁移或新增配置。真实小黑盒账号发评与完整宿主运行仍需部署验收。
 
 ## v1.3.6 重点
 
@@ -64,7 +70,7 @@
 - Python 3.12–3.14；
 - 可访问小黑盒所需 HTTPS 域名。
 
-CI 会持续验证最低支持版本 4.24.2、重点版本 4.26.2 和当前支持范围内的最新稳定 AstrBot。详细结论见 [兼容性说明](docs/compatibility.md)。
+CI 会持续验证最低支持版本 4.24.2、重点版本 4.26.2、4.29.4、4.30.2 和当前支持范围内的最新稳定 AstrBot。详细结论见 [兼容性说明](docs/compatibility.md)。
 
 ## 安装
 

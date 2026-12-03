@@ -108,3 +108,27 @@ jobs:
               for value in vars(module).values()
           )
           PY
+
+  publish-v1-3-7:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [quality, astrbot-compat, astrbot-latest-stable, astrbot-runtime-smoke]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Publish explicitly authorized v1.3.7 release after CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if ! grep -Fxq 'version: v1.3.7' metadata.yaml; then
+            exit 0
+          fi
+          if gh release view v1.3.7 >/dev/null 2>&1; then
+            exit 0
+          fi
+          awk '/^## v1\.3\.7 - / {p=1; next} /^## v/ && p {exit} p' CHANGELOG.md > /tmp/release-notes.md
+          test -s /tmp/release-notes.md
+          gh release create v1.3.7 --target "$GITHUB_SHA" --title "v1.3.7 · AstrBot 4.30.2 compatibility" --notes-file /tmp/release-notes.md
