@@ -49,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        astrbot-version: ["4.24.2", "4.26.2"]
+        astrbot-version: ["4.24.2", "4.26.2", "4.29.4", "4.30.2"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -75,3 +75,36 @@ jobs:
         run: python -m pip install --no-deps "AstrBot>=4.24.2,<5"
       - name: Validate latest stable AstrBot API contract
         run: python tools/check_astrbot_contract.py
+
+  astrbot-runtime-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install real host and plugin dependencies
+        run: python -m pip install "AstrBot==4.30.2" -e ".[test]"
+      - name: Verify dependencies
+        run: python -m pip check
+      - name: Real host plugin import
+        run: |
+          python - <<'PY'
+          import importlib
+          import sys
+          import types
+          from pathlib import Path
+
+          from astrbot.api.star import Star
+
+          package = types.ModuleType("plugin_under_test")
+          package.__path__ = [str(Path.cwd())]
+          sys.modules[package.__name__] = package
+          module = importlib.import_module("plugin_under_test.main")
+          assert any(
+              isinstance(value, type) and issubclass(value, Star)
+              and value is not Star and value.__module__ == module.__name__
+              for value in vars(module).values()
+          )
+          PY
