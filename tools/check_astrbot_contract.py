@@ -44,10 +44,27 @@ CONTRACT: dict[str, tuple[str, ...]] = {
         "def get_result(",
     ),
     "core/agent/message.py": ("TextPart", "mark_as_temp"),
-    "core/pipeline/process_stage/method/agent_sub_stages/internal.py": (
+}
+AGENT_STAGE = "core/pipeline/process_stage/method/agent_sub_stages/internal.py"
+LEGACY_AGENT_CONTRACT = {
+    AGENT_STAGE: (
         "EventType.OnWaitingLLMRequestEvent",
         "await build_main_agent(",
         "EventType.OnLLMRequestEvent",
+    ),
+}
+RUNTIME_AGENT_CONTRACT = {
+    AGENT_STAGE: ("await prepare_agent_input(", "await session.run_turn("),
+    "core/agent_input.py": ("EventType.OnWaitingLLMRequestEvent",),
+    "core/astr_agent_runtime/main_session.py": (
+        "await collect_initial_request(",
+        "await build_main_agent(",
+    ),
+    "core/astr_agent_runtime/main_agent/builder.py": ("EventType.OnLLMRequestEvent",),
+    "core/astr_agent_runtime/hooks.py": (
+        "EventType.OnAgentBeginEvent",
+        "EventType.OnAgentDoneEvent",
+        "EventType.OnLLMResponseEvent",
     ),
 }
 WEB_CONTRACT = {
@@ -87,6 +104,8 @@ def main() -> int:
         raise SystemExit(f"expected AstrBot {args.expected_version}, found {installed}")
     failures: list[str] = []
     contract = dict(CONTRACT)
+    runtime_agent = version_tuple(installed) >= (4, 30, 0)
+    contract.update(RUNTIME_AGENT_CONTRACT if runtime_agent else LEGACY_AGENT_CONTRACT)
     if version_tuple(installed) >= (4, 26, 2):
         contract.update(WEB_CONTRACT)
     for relative, symbols in contract.items():
@@ -98,20 +117,27 @@ def main() -> int:
         for symbol in symbols:
             if symbol not in source:
                 failures.append(f"missing symbol text {symbol!r} in astrbot/{relative}")
-    agent_stage = root / "core/pipeline/process_stage/method/agent_sub_stages/internal.py"
-    if agent_stage.is_file():
-        source = agent_stage.read_text(encoding="utf-8")
-        ordered_symbols = (
-            "EventType.OnWaitingLLMRequestEvent",
-            "await build_main_agent(",
-            "EventType.OnLLMRequestEvent",
+    # The 4.30 runtime moved the waiting hook to input preparation and the
+    # request hook to the builder. Check ordering within each execution stage.
+    ordered_contract = (
+        (
+            (AGENT_STAGE, ("await prepare_agent_input(", "await session.run_turn(")),
+            (
+                "core/astr_agent_runtime/main_session.py",
+                ("await collect_initial_request(", "await build_main_agent("),
+            ),
         )
-        positions = tuple(source.find(symbol) for symbol in ordered_symbols)
+        if runtime_agent
+        else ((AGENT_STAGE, LEGACY_AGENT_CONTRACT[AGENT_STAGE]),)
+    )
+    for relative, symbols in ordered_contract:
+        path = root / relative
+        if not path.is_file():
+            continue
+        source = path.read_text(encoding="utf-8")
+        positions = tuple(source.find(symbol) for symbol in symbols)
         if -1 not in positions and positions != tuple(sorted(positions)):
-            failures.append(
-                "unexpected Agent stage order: waiting hook must run before build_main_agent "
-                "and on_llm_request"
-            )
+            failures.append(f"unexpected Agent stage order: {relative}")
     if failures:
         raise SystemExit("\n".join(failures))
     page_status = "with Plugin Page API" if WEB_CONTRACT.keys() <= contract.keys() else "core only"
