@@ -12,7 +12,7 @@ from typing import Any
 from astrbot.api.web import error_response, json_response, request, stream_response
 
 from . import __version__
-from .api_client import RateLimitedError
+from .api_client import XiaoheiheApiError
 from .config_service import DEFAULT_CONFIG, ConfigValidationError
 from .metrics import usage_by_day
 from .runtime import PLUGIN_NAME, RuntimeServices
@@ -442,9 +442,12 @@ class WebApiController:
             preview["revision"] = hmac.digest(self._preview_key, material, "sha256").hex()
             if not commit:
                 return json_response(preview)
+            revision = payload.get("revision")
             if (
                 payload.get("intent") != preview["intent"]
-                or payload.get("revision") != preview["revision"]
+                or not isinstance(revision, str)
+                or not revision.isascii()
+                or not hmac.compare_digest(revision, preview["revision"])
             ):
                 return error_response("账号、模式或正文已改变，请重新预览确认", status_code=409)
             feed = self.runtime.feed_service(profile_id, client, self._unused_synthetic_dispatch)
@@ -452,11 +455,17 @@ class WebApiController:
             return json_response({"approved": True, "result": result})
         except (SecurityError, ValueError) as exc:
             return error_response(str(exc), status_code=400)
-        except RateLimitedError as exc:
-            delay = max(30, int(exc.retry_after or 0))
-            return error_response(
-                f"发送限流，已保留编辑稿，请在 {delay} 秒后重新确认", status_code=429
-            )
+        except XiaoheiheApiError as exc:
+            if exc.category == "policy_changed":
+                return error_response(
+                    "账号或发送策略已改变，已保留编辑稿，请重新预览", status_code=409
+                )
+            if exc.category == "rate_limited":
+                delay = max(30, int(exc.retry_after or 0))
+                return error_response(
+                    f"发送限流，已保留编辑稿，请在 {delay} 秒后重新确认", status_code=429
+                )
+            return error_response(f"批准候选失败: {_safe_error(exc)}", status_code=502)
         except Exception as exc:
             return error_response(f"批准候选失败: {_safe_error(exc)}", status_code=502)
 

@@ -371,7 +371,7 @@ class FakeSendingClient:
         self.send_calls = 0
 
     async def send_comment(self, route, content, *, before_write):
-        before_write()
+        await before_write()
         self.send_calls += 1
         if self.error:
             raise self.error

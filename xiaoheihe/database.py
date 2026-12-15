@@ -506,8 +506,9 @@ class Database:
     async def transaction(self) -> AsyncIterator[aiosqlite.Connection]:
         async with self._write_lock:
             connection = self.connection
-            await connection.execute("BEGIN IMMEDIATE")
             try:
+                # SQLite may have started the transaction when the await is cancelled.
+                await connection.execute("BEGIN IMMEDIATE")
                 yield connection
                 await connection.commit()
             except BaseException:

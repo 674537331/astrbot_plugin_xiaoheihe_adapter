@@ -3180,3 +3180,77 @@ async def test_same_post_image_shares_one_provider_request_and_links_both_events
         assert len(calls) == 3
     finally:
         await plugin.terminate()
+
+
+@pytest.mark.parametrize("first_failure", [RuntimeError, TimeoutError])
+async def test_thread_compressor_falls_back_and_counts_each_attempt(
+    isolated_smoke_import, first_failure
+):
+    from types import SimpleNamespace
+
+    root = Path.cwd()
+    spec = importlib.util.spec_from_file_location(
+        "xhh_plugin_smoke", root / "main.py", submodule_search_locations=[str(root)]
+    )
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    calls = []
+
+    class Provider:
+        def __init__(self, name):
+            self.name = name
+
+        async def text_chat(self, **kwargs):
+            calls.append(self.name)
+            if self.name == "context":
+                raise first_failure("首选模型不可用")
+            text = (
+                "无效响应"
+                if self.name == "main"
+                else (
+                    '{"post_summary":"周末组队","thread_overview":"周日下午集合",'
+                    '"thread_items":[],"local_topic":"组队","relation_to_post":"related"}'
+                )
+            )
+            return SimpleNamespace(completion_text=text, usage={"input": 20, "output": 5})
+
+    ctx = SimpleNamespace(
+        register_web_api=lambda *args: None,
+        get_provider_by_id=Provider,
+        get_using_provider=lambda umo: Provider("session"),
+    )
+    plugin = module.XiaoheiheAdapterPlugin(ctx, AstrBotConfig())
+    extras = {}
+    event = SimpleNamespace(
+        get_extra=extras.get,
+        set_extra=extras.__setitem__,
+        unified_msg_origin="xiaoheihe:GroupMessage:test",
+        reply_metrics=module.ReplyMetrics(),
+    )
+    source = ThreadCompressionSource(
+        "post-1", "楼主", "组队", "正文" * 300, "最近评论", "直接回复", "用户", "当前消息"
+    )
+    settings = plugin.runtime.config.snapshot()["context"]
+    settings["thread_reply_compression_trigger_chars"] = 500
+    try:
+        result = await plugin._compress_thread_context(
+            event,
+            source,
+            profile_id="default",
+            context_settings=settings,
+            provider_settings={"context_provider_id": "context", "llm_provider_id": "main"},
+        )
+        metrics = event.reply_metrics
+        assert metrics.compress_ms is not None
+        if first_failure is TimeoutError:
+            assert calls == ["context"] and result is None
+            assert metrics.compress_calls == 1 and metrics.usage_reports == 0
+        else:
+            assert calls == ["context", "main", "session"]
+            assert result and "周日下午集合" in result
+            assert metrics.compress_calls == 3
+            assert metrics.usage_reports == 2 and metrics.input_tokens == 40
+    finally:
+        await plugin.terminate()

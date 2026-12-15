@@ -333,7 +333,11 @@ class XiaoheiheApiClient:
         return _merge_post_and_thread_context(post_context, thread_context)
 
     async def send_comment(
-        self, route: RoutingTarget, content: str, *, before_write: Callable[[], None] | None = None
+        self,
+        route: RoutingTarget,
+        content: str,
+        *,
+        before_write: Callable[[], Awaitable[None]] | None = None,
     ) -> SendResult:
         body = {
             "is_cy": "0",
@@ -394,7 +398,7 @@ class XiaoheiheApiClient:
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
         form_body: dict[str, Any] | None = None,
-        before_write: Callable[[], None] | None = None,
+        before_write: Callable[[], Awaitable[None]] | None = None,
     ) -> ApiResponse:
         await self.start()
         if self._client is None:
@@ -435,7 +439,7 @@ class XiaoheiheApiClient:
         while True:
             await self._limiter.wait()
             if before_write:
-                before_write()
+                await before_write()
             # Sign after throttling, once per actual HTTP attempt. A queued
             # request or Retry-After delay must not reuse an expired signature.
             signed = self._signer.sign(

@@ -331,9 +331,10 @@ class RuntimeServices:
                             "该事件已有失败的评论发送记录，已阻止再次发送",
                             category="duplicate_send_guard",
                         )
-            account = await self.repository.account_state(route.profile_id)
 
-            def guard():
+            async def guard() -> None:
+                # A concurrent 401/403 can pause this profile during the limiter wait.
+                account = await self.repository.account_state(route.profile_id)
                 current = self.config.snapshot()
                 enabled = any(
                     p["profile_id"] == route.profile_id
@@ -373,7 +374,7 @@ class RuntimeServices:
             )
             attempted_at = time.time()
             try:
-                guard()
+                await guard()
                 result = await client.send_comment(route, text, before_write=guard)
             except SendUncertainError as exc:
                 await self.repository.mark_event(
@@ -576,7 +577,7 @@ class RuntimeServices:
     ) -> int | None:
         config = self.config.snapshot()
         text = sanitize_reply_text(content, int(config["reply"]["max_reply_chars"]))
-        candidate_id = await self.repository.create_feed_candidate(
+        return await self.repository.create_feed_candidate(
             route.profile_id,
             route.post_id,
             str(metadata.get("post_title", "")),
@@ -586,14 +587,8 @@ class RuntimeServices:
             incoming_event_id=event_id,
             account_uid=str(metadata.get("account_uid", "")),
             simulation_only=bool(metadata.get("simulation_only", False)),
-        )
-        await self.repository.mark_event(
-            event_id,
-            EventState.GENERATED,
-            reply_text=text,
             generated_ms=generated_ms,
         )
-        return candidate_id
 
     async def expire_reply(
         self,
@@ -630,30 +625,12 @@ class RuntimeServices:
         generated_ms: int,
     ) -> None:
         if event_id is not None:
-            row = await self.repository.db.fetchone(
-                "SELECT status FROM incoming_events WHERE id = ?",
-                (event_id,),
+            await self.repository.schedule_retry(
+                event_id,
+                error,
+                max_retries=int(self.config.snapshot()["reply"]["max_retries"]),
+                generated_ms=generated_ms,
             )
-            status = str(row["status"]) if row else ""
-            if status not in {
-                EventState.RETRY_WAIT.value,
-                EventState.SEND_UNKNOWN.value,
-                EventState.SENT.value,
-                EventState.DRY_RUN.value,
-                EventState.DRAFT.value,
-                EventState.DEAD_LETTER.value,
-            }:
-                await self.repository.mark_event(
-                    event_id,
-                    EventState.GENERATED,
-                    error=error,
-                    generated_ms=generated_ms,
-                )
-                await self.repository.schedule_retry(
-                    event_id,
-                    error,
-                    max_retries=int(self.config.snapshot()["reply"]["max_retries"]),
-                )
         self.logging.emit(
             "WARNING",
             error,

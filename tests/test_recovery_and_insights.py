@@ -64,7 +64,7 @@ class Server:
         return ThreadContext(post_id, "游戏讨论", "周末的游戏", "100", "作者", [])
 
     async def send_comment(self, route, text, *, before_write):
-        before_write()
+        await before_write()
         self.sent.append((route.post_id, text))
         if self.error:
             raise self.error
@@ -593,3 +593,175 @@ async def test_rate_limited_passive_waits_for_server_delay(stack):
     assert row["next_retry_at"] >= start + 90 and row["failure_category"] == "限流"
     assert await worker(x).recover_pending() == 0
     assert len(x.server.sent) == 1
+
+
+@pytest.mark.parametrize("failure", [asyncio.CancelledError, RuntimeError])
+async def test_pending_review_survives_dispatch_cleanup(stack, failure):
+    x = stack
+    item = replace(
+        notice("review", time.time()),
+        event_type=NotificationType.PROACTIVE_FEED,
+        delivery_mode="review",
+        account_uid="bot",
+    )
+    eid = await x.repo.claim_event(item)
+
+    async def capture_then_fail(event_id, notification, *args):
+        await x.rt.capture_feed_candidate(
+            event_id=event_id,
+            route=notification.route,
+            content="等待人工审核",
+            metadata={"account_uid": "bot"},
+            generated_ms=85,
+        )
+        raise failure("清理中断")
+
+    service = worker(x)
+    service.dispatch = capture_then_fail
+    with pytest.raises(failure, match="清理中断"):
+        await service._handle(item, event_id=eid)
+    await x.rt.fail_reply(event_id=eid, route=item.route, error="收尾异常", generated_ms=99)
+    assert await x.repo.schedule_retry(eid, "再次取消", max_retries=0) == EventState.GENERATED
+    record = (await x.repo.list_events())["items"][0]
+    assert record["retry_count"] == 0 and record["next_retry_at"] is None
+    assert record["generated_ms"] == 85 and not record["error"]
+    assert await x.repo.reject_feed_candidate(1)
+    assert (await x.repo.list_events())["items"][0]["status"] == "ignored"
+
+
+@pytest.mark.parametrize(
+    "interrupt_after", ["BEGIN IMMEDIATE", "INSERT OR IGNORE INTO feed_candidates"]
+)
+async def test_cancelled_candidate_transaction_rolls_back(stack, monkeypatch, interrupt_after):
+    x = stack
+    item = replace(notice("atomic", time.time()), event_type=NotificationType.PROACTIVE_FEED)
+    eid = await x.repo.claim_event(item)
+    await x.repo.mark_event(eid, EventState.DISPATCHED)
+    execute = x.db.connection.execute
+
+    async def interrupt(sql, *args):
+        cursor = await execute(sql, *args)
+        if interrupt_after in sql:
+            raise asyncio.CancelledError("中断写入")
+        return cursor
+
+    async def capture():
+        return await x.rt.capture_feed_candidate(
+            event_id=eid, route=item.route, content="待审", metadata={}, generated_ms=12
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(x.db.connection, "execute", interrupt)
+        with pytest.raises(asyncio.CancelledError, match="中断写入"):
+            await capture()
+    assert not x.db.connection.in_transaction
+    assert not await x.db.fetchone("SELECT 1 FROM feed_candidates")
+    assert (await x.repo.list_events())["items"][0]["status"] == "dispatched"
+    assert await capture()
+    assert (await x.repo.list_events())["items"][0]["status"] == "generated"
+
+
+async def test_missing_event_keeps_original_cancellation(stack):
+    x = stack
+    item = notice("deleted", time.time())
+    eid = await x.repo.claim_event(item)
+
+    async def remove_then_cancel(*args):
+        await x.db.execute("DELETE FROM incoming_events WHERE id=?", (eid,))
+        raise asyncio.CancelledError("已取消")
+
+    service = worker(x)
+    service.dispatch = remove_then_cancel
+    with pytest.raises(asyncio.CancelledError, match="已取消"):
+        await service._handle(item, event_id=eid)
+
+
+@pytest.mark.parametrize("new_count", [1, 20, 42])
+async def test_unread_first_history_page_excludes_new_arrivals(repository, new_count):
+    server = OffsetServer(15)
+    service = reader(repository, server, 3)
+    service.config["polling"]["initial_backfill_count"] = 3
+
+    async def interrupted(_):
+        raise RuntimeError("首条落库前中断")
+
+    service._accept = interrupted
+    with pytest.raises(RuntimeError, match="首条落库前中断"):
+        await service.poll_once()
+    state = await repository.notification_backfill("default", "mention:initial")
+    assert state["next_offset"] == 0 and state["anchor_id"] == "15"
+    restored = reader(repository, OffsetServer(15 + new_count), 3)
+    for _ in range(6):
+        await restored.poll_once()
+    assert (await repository.list_events())["total"] == new_count + 3
+    assert await repository.event_exists("default", "15")
+    assert await repository.event_exists("default", "13")
+    assert not await repository.event_exists("default", "12")
+    assert not await repository.notification_backfill("default", "mention:initial")
+
+
+@pytest.mark.parametrize("code", [401, 403])
+async def test_auth_invalid_during_throttle_preserves_review(stack, code):
+    from tests.test_api_client import client_with_handler
+
+    x = stack
+    x.rt.config.raw["proactive_feed"]["dry_run"] = False
+    await generate(x)
+    await preview(x)
+    requests = []
+    client, http = client_with_handler(requests.append)
+    client.credentials = x.server.credentials
+
+    async def get_client(profile):
+        return client
+
+    async def invalidate():
+        await x.repo.update_account_state(
+            "default",
+            status="credential_invalid" if code == 401 else "failed",
+            circuit_open_until=0 if code == 401 else time.time() + 600,
+        )
+
+    x.rt.get_client = get_client
+    client._limiter.wait = invalidate
+    try:
+        result = await x.api.feed_approve("1")
+        assert not requests
+        assert result["status_code"] == 409
+        candidate = await x.repo.feed_candidate(1)
+        assert candidate["status"] == "pending" and candidate["edited_text"] == "人工修改"
+        assert not await x.repo.due_retry_events()
+    finally:
+        await http.aclose()
+
+
+@pytest.mark.parametrize("signature", [None, 42, [], "非 ASCII 签名", "0" * 64])
+async def test_malformed_preview_revision_is_rejected(stack, signature):
+    x = stack
+    await generate(x)
+    await preview(x)
+    REQUEST._json["revision"] = signature
+    assert (await x.api.feed_approve("1"))["status_code"] == 409
+    assert (await x.repo.feed_candidate(1))["status"] == "pending"
+    assert not x.server.sent
+
+
+async def test_completed_failed_shared_image_call_is_not_reused():
+    calls = ImageCalls()
+    fresh = ReplyMetrics()
+    key = ("profile", "post")
+    readers = []
+
+    async def success():
+        return SimpleNamespace(usage={"input": 23, "output": 6})
+
+    async def first():
+        # Run the next reader after this task fails but before its owner detaches.
+        readers.append(asyncio.create_task(calls.run(key, success, 1, fresh)))
+        raise ValueError("首个请求失败")
+
+    with pytest.raises(ValueError, match="首个请求失败"):
+        await calls.run(key, first, 1, ReplyMetrics())
+    await readers[0]
+    assert fresh.image_calls == 1 and fresh.image_hits == 0
+    assert fresh.input_tokens == 23 and not calls.calls

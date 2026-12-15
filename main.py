@@ -1234,7 +1234,7 @@ class XiaoheiheAdapterPlugin(Star):
                         "elapsed_ms": round((time.monotonic() - attempt_started) * 1000),
                     },
                 )
-                break
+                continue
             finally:
                 if metrics:
                     metrics.compress_ms = (metrics.compress_ms or 0) + elapsed(attempt_started)

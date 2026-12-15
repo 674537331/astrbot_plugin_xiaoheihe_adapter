@@ -289,12 +289,19 @@ class NotificationService:
         offset = int(state["next_offset"])
         remaining = int(state["remaining"])
         anchor = str(state["anchor_id"])
+        # At offset zero the anchor is the first *unread* historical notification.
+        # Preserve it if an entire page of new arrivals now precedes it.
+        unread_head = anchor if offset == 0 else str(state["boundary_event_id"])
         page = await self.client.fetch_notifications(
             event_type, cursor=str(offset), page=offset // page_size + 1, page_size=page_size
         )
         for item in page.items:
             n = item["notification"]
-            if offset and anchor and _event_at_or_before(anchor, n.external_event_id):
+            if unread_head:
+                if _event_is_newer(n.external_event_id, unread_head):
+                    continue
+                unread_head = ""
+            elif anchor and _event_at_or_before(anchor, n.external_event_id):
                 continue
             if not await self._accept(n):
                 return
@@ -311,6 +318,7 @@ class NotificationService:
             next_offset,
             remaining if page.has_more else 0,
             anchor,
+            unread_head=unread_head,
         )
 
     async def _poll_backfill(
@@ -711,17 +719,11 @@ class NotificationService:
                 await self.repository.mark_event(event_id, EventState.DISPATCHED)
                 await self.dispatch(event_id, notification, context, decision)
         except asyncio.CancelledError as exc:
-            # An event already handed to AstrBot can outlive the poller.
-            if (
-                await self.repository.db.fetchone(
-                    "SELECT status FROM incoming_events WHERE id=?", (event_id,)
-                )
-            )["status"] == EventState.DISPATCHED.value:
-                raise
             await self.repository.schedule_retry(
                 event_id,
                 str(exc) or "事件处理任务被取消",
                 max_retries=int(self.config["reply"]["max_retries"]),
+                before_dispatch_only=True,
             )
             raise
         except Exception as exc:

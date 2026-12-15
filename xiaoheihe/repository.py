@@ -204,15 +204,25 @@ class Repository:
                 )
 
     async def save_initial_scan(
-        self, profile: str, kind: str, offset: int, remaining: int, anchor: str
+        self,
+        profile: str,
+        kind: str,
+        offset: int,
+        remaining: int,
+        anchor: str,
+        *,
+        unread_head: str = "",
     ) -> None:
         if remaining <= 0:
-            await self.clear_notification_backfill(profile, kind + ":initial", "")
+            await self.db.execute(
+                "DELETE FROM notification_backfills WHERE profile_id=? AND event_type=?",
+                (profile, kind + ":initial"),
+            )
             return
         await self.db.execute(
             """UPDATE notification_backfills SET next_offset=?,remaining=?,
-               anchor_id=?,updated_at=? WHERE profile_id=? AND event_type=?""",
-            (offset, remaining, anchor, time.time(), profile, kind + ":initial"),
+               anchor_id=?,boundary_event_id=?,updated_at=? WHERE profile_id=? AND event_type=?""",
+            (offset, remaining, anchor, unread_head, time.time(), profile, kind + ":initial"),
         )
 
     async def advance_notification_cursor(
@@ -410,18 +420,33 @@ class Repository:
         *,
         max_retries: int,
         retry_after: float = 0,
-    ) -> EventState:
+        generated_ms: int | None = None,
+        before_dispatch_only: bool = False,
+    ) -> EventState | None:
         now = time.time()
         async with self.db.transaction() as connection:
             cursor = await connection.execute(
-                "SELECT retry_count, status FROM incoming_events WHERE id = ?",
+                """SELECT retry_count, status,
+                          EXISTS (SELECT 1 FROM feed_candidates
+                                  WHERE incoming_event_id=incoming_events.id
+                                    AND status IN ('pending','sending','send_unknown','sent'))
+                             AS review_owned
+                   FROM incoming_events WHERE id=?""",
                 (event_id,),
             )
             row = await cursor.fetchone()
             if row is None:
-                raise ValueError("待重试事件不存在")
+                return None
             current_state = str(row["status"])
-            if current_state in {
+            # The host pipeline can outlive a cancelled worker. Only the review
+            # queue can advance a pending candidate, even on a late send failure.
+            if before_dispatch_only and current_state in {
+                EventState.DISPATCHED.value,
+                EventState.GENERATED.value,
+            }:
+                return EventState(current_state)
+            # Automatic sends also pass through GENERATED before a retryable 429.
+            if row["review_owned"] or current_state in {
                 EventState.DRAFT.value,
                 EventState.RETRY_WAIT.value,
                 EventState.SEND_UNKNOWN.value,
@@ -437,10 +462,10 @@ class Repository:
                     """
                     UPDATE incoming_events
                     SET status = 'dead_letter', error = ?, completed_at = ?,
-                        next_retry_at = NULL, updated_at = ?
+                        next_retry_at = NULL, updated_at = ?, generated_ms=COALESCE(?,generated_ms)
                     WHERE id = ?
                     """,
-                    (redact_text(error)[:2000], now, now, event_id),
+                    (redact_text(error)[:2000], now, now, generated_ms, event_id),
                 )
                 return EventState.DEAD_LETTER
             delay = max(retry_after, min(1800, 30 * (2**retry_count)))
@@ -448,10 +473,10 @@ class Repository:
                 """
                 UPDATE incoming_events
                 SET status = 'retry_wait', error = ?, retry_count = retry_count + 1,
-                    next_retry_at = ?, updated_at = ?
+                    next_retry_at = ?, updated_at = ?, generated_ms=COALESCE(?,generated_ms)
                 WHERE id = ?
                 """,
-                (redact_text(error)[:2000], now + delay, now, event_id),
+                (redact_text(error)[:2000], now + delay, now, generated_ms, event_id),
             )
             return EventState.RETRY_WAIT
 
@@ -1168,28 +1193,55 @@ class Repository:
         incoming_event_id: int | None = None,
         account_uid: str = "",
         simulation_only: bool = False,
+        generated_ms: int | None = None,
     ) -> int | None:
-        cursor = await self.db.execute(
-            """
-            INSERT OR IGNORE INTO feed_candidates(
-                profile_id, post_id, post_title, post_author_uid,
-                generated_text, reason, incoming_event_id, created_at, account_uid, simulation_only
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                profile_id,
-                post_id,
-                title,
-                str(author_uid),
-                text,
-                reason,
-                incoming_event_id,
-                time.time(),
-                account_uid,
-                int(simulation_only),
-            ),
-        )
-        return int(cursor.lastrowid) if cursor.rowcount == 1 else None
+        now = time.time()
+        # Commit the candidate together with its reviewable parent. A cancellation
+        # between two independent commits could otherwise leave a dispatched event.
+        async with self.db.transaction() as connection:
+            cursor = await connection.execute(
+                """
+                INSERT OR IGNORE INTO feed_candidates(
+                    profile_id, post_id, post_title, post_author_uid,
+                    generated_text, reason, incoming_event_id, created_at, account_uid,
+                    simulation_only
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    profile_id,
+                    post_id,
+                    title,
+                    str(author_uid),
+                    text,
+                    reason,
+                    incoming_event_id,
+                    now,
+                    account_uid,
+                    int(simulation_only),
+                ),
+            )
+            if cursor.rowcount != 1:
+                return None
+            if incoming_event_id is not None:
+                parent = await connection.execute(
+                    """UPDATE incoming_events
+                       SET status='generated',reply_text=?,reply_hash=?,error='',
+                           generated_ms=COALESCE(?,generated_ms),next_retry_at=NULL,updated_at=?
+                       WHERE id=? AND profile_id=? AND post_id=?
+                         AND status IN ('claimed','context_ready','dispatched','generated')""",
+                    (
+                        text,
+                        _content_hash(text),
+                        generated_ms,
+                        now,
+                        incoming_event_id,
+                        profile_id,
+                        post_id,
+                    ),
+                )
+                if parent.rowcount != 1:
+                    raise ValueError("关联事件状态或目标已变化，未创建候选")
+            return int(cursor.lastrowid)
 
     async def proactive_event_id(self, profile_id: str, post_id: str) -> int | None:
         row = await self.db.fetchone(

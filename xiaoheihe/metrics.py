@@ -148,6 +148,14 @@ class ImageCalls:
     ) -> Any:
         started = time.monotonic()
         entry = self.calls.get(key) if key else None
+        if (
+            entry
+            and entry.task.done()
+            and (entry.task.cancelled() or entry.task.exception() is not None)
+        ):
+            # Older readers may still be unwinding. Their finally blocks only
+            # remove the entry they own, so a replacement can start right away.
+            entry = None
         owner = entry is None
         if entry is None:
             entry = _SharedCall(asyncio.create_task(factory()))
