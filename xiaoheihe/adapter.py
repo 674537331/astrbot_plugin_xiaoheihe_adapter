@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import secrets
 import time
-from contextlib import suppress
 from typing import Any
 
 from astrbot.api.event import MessageChain
@@ -20,11 +19,13 @@ from astrbot.core.platform.astr_message_event import MessageSession
 
 from .context_builder import BuiltContext, ContextBuilder
 from .event import XiaoheiheMessageEvent, aggregate_text
+from .feed_service import feed_mode
 from .models import (
     ContentOwnerRole,
     EventState,
     ImageAttribution,
     Notification,
+    NotificationType,
     PermissionDecision,
     RoutingTarget,
 )
@@ -161,6 +162,7 @@ class XiaoheihePlatformAdapter(Platform):
         self._service: NotificationService | None = None
         self._context_builder: ContextBuilder | None = None
         self._feed_task: asyncio.Task[Any] | None = None
+        self._resume_after: float | None = None
         self.running = False
         self._refresh.set()
 
@@ -196,28 +198,22 @@ class XiaoheihePlatformAdapter(Platform):
                 await self._stop_profile_services()
                 if self._stop.is_set():
                     break
+                self._resume_after = None
                 try:
                     await self._start_profile_services()
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
+                    self._resume_after = 60
                     runtime.logging.emit(
                         "ERROR",
                         f"适配器后台服务启动失败: {exc}",
                         profile_id=str(self.config.get("profile_id", "default")),
                     )
-                refresh_wait = asyncio.create_task(self._refresh.wait())
-                stop_wait = asyncio.create_task(self._stop.wait())
-                done, pending = await asyncio.wait(
-                    {refresh_wait, stop_wait},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                for task in pending:
-                    task.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
-                for task in done:
-                    with suppress(asyncio.CancelledError):
-                        task.result()
+                try:
+                    await asyncio.wait_for(self._refresh.wait(), timeout=self._resume_after)
+                except TimeoutError:
+                    self.request_refresh()
         finally:
             self.running = False
             await self._stop_profile_services()
@@ -241,6 +237,8 @@ class XiaoheihePlatformAdapter(Platform):
         account = await runtime.repository.account_state(profile_id)
         circuit_open_until = float(account.get("circuit_open_until") or 0)
         if account.get("status") == "credential_invalid" or circuit_open_until > time.time():
+            if account.get("status") != "credential_invalid":
+                self._resume_after = max(0.05, circuit_open_until - time.time())
             runtime.logging.emit(
                 "WARNING",
                 "账号凭证失效或熔断仍在生效，适配器暂停网络任务",
@@ -248,6 +246,16 @@ class XiaoheihePlatformAdapter(Platform):
                 details={"circuit_open_until": circuit_open_until},
             )
             return
+        if circuit_open_until > 0:
+            # Only a successful read-only probe may reopen a temporary circuit.
+            result = await runtime.auth.check(profile_id)
+            if result.get("state") != "success":
+                if result.get("state") != "credential_invalid":
+                    self._resume_after = 60
+                return
+            runtime.clear_temporary_circuit(profile_id)
+            if self._refresh.is_set() or self._stop.is_set():
+                return
         client = await runtime.get_client(profile_id)
         config = runtime.config.snapshot()
         context_config = config["context"]
@@ -311,7 +319,6 @@ class XiaoheihePlatformAdapter(Platform):
                     str(self.config.get("profile_id", "default")),
                     exc,
                 )
-                await asyncio.sleep(max(300, interval))
             try:
                 jitter_ms = secrets.randbelow(max(0, jitter) * 1000 + 1)
                 delay = max(300, interval) + jitter_ms / 1000
@@ -351,6 +358,51 @@ class XiaoheihePlatformAdapter(Platform):
         credentials = client.credentials
         if credentials is None:
             raise RuntimeError("分发事件时账号凭证不存在")
+        profile = runtime.config.profile(notification.profile_id)
+        mode = notification.delivery_mode
+        if not profile.get("enabled", True) or (
+            notification.account_uid and notification.account_uid != credentials.uid
+        ):
+            await runtime.repository.mark_event(
+                event_id, EventState.DEAD_LETTER, error="账号已禁用或登录身份已变更"
+            )
+            return
+        if notification.event_type is NotificationType.PROACTIVE_FEED:
+            feed = runtime_config["proactive_feed"]
+            if not feed.get("enabled") or mode not in {
+                "simulate_review",
+                "simulate",
+                "review",
+                "direct",
+                "draft",
+            }:
+                await runtime.repository.mark_event(
+                    event_id, EventState.DEAD_LETTER, error="主动刷帖已关闭或旧任务缺少发送策略"
+                )
+                return
+            if not proactive and not await runtime.repository.reserve_proactive_request(
+                notification.profile_id, int(feed["max_per_day"])
+            ):
+                tomorrow = (int(time.time()) // 86400 + 1) * 86400
+                await runtime.repository.defer_event(
+                    event_id,
+                    "主动生成额度已用完，等待下一天",
+                    delay_seconds=max(30, tomorrow - time.time()),
+                )
+                return
+            proactive = True
+            live_dry, live_review = proactive_delivery_settings(feed)
+            dry_run_override = live_dry or mode in {"simulate", "simulate_review", "draft"}
+            capture_candidate = mode != "draft" and (
+                live_review or mode in {"review", "simulate_review"}
+            )
+            candidate_metadata = candidate_metadata or {
+                "post_title": context.thread.title,
+                "post_author_uid": notification.post_author_uid,
+                "candidate_reason": "恢复主动帖子任务，等待审核",
+            }
+        elif mode in {"draft", "simulate"}:
+            dry_run_override = True
         message = AstrBotMessage()
         message.type = MessageType.GROUP_MESSAGE
         message.self_id = credentials.uid
@@ -432,7 +484,6 @@ class XiaoheihePlatformAdapter(Platform):
                 runtime_config["reply"].get("provider_fallback_grace_seconds", 60)
             ),
         }
-        profile = runtime.config.profile(notification.profile_id)
         dry_run = (
             bool(profile.get("dry_run", True))
             if dry_run_override is None
@@ -452,6 +503,12 @@ class XiaoheihePlatformAdapter(Platform):
             candidate_metadata=candidate_metadata,
             reply_timeout_seconds=effective_reply_timeout,
         )
+        event.draft_only = mode == "draft"
+        event.account_uid = credentials.uid
+        event.candidate_metadata["account_uid"] = credentials.uid
+        event.candidate_metadata["simulation_only"] = dry_run
+        event.reply_metrics.queue_ms = notification.queue_ms
+        event.reply_metrics.read_ms = notification.read_ms
         event.is_wake = True
         event.is_at_or_wake_command = True
         if permission.map_as_admin:
@@ -485,11 +542,24 @@ class XiaoheihePlatformAdapter(Platform):
         runtime = get_runtime()
         if self._context_builder is None:
             return
+        if not notification.delivery_mode:
+            notification.delivery_mode = feed_mode(runtime.config.snapshot()["proactive_feed"])
         event_id = await runtime.repository.claim_event(notification)
         if event_id is None:
             return
-        client = await runtime.get_client(notification.profile_id)
-        context = await self._context_builder.build(notification, client)
+        started = time.monotonic()
+        try:
+            client = await runtime.get_client(notification.profile_id)
+            context = await self._context_builder.build(notification, client)
+        except (Exception, asyncio.CancelledError) as exc:
+            await runtime.repository.schedule_retry(
+                event_id,
+                str(exc) or "帖子读取取消",
+                max_retries=int(runtime.config.snapshot()["reply"]["max_retries"]),
+                retry_after=getattr(exc, "retry_after", 0) or 0,
+            )
+            raise
+        notification.read_ms = round((time.monotonic() - started) * 1000)
         await runtime.repository.mark_event(event_id, EventState.CONTEXT_READY)
         await runtime.repository.record_session(notification.route)
         await runtime.repository.mark_event(event_id, EventState.DISPATCHED)
@@ -516,7 +586,12 @@ class XiaoheihePlatformAdapter(Platform):
         if not text:
             raise ValueError("主动发送消息链不包含文本")
         profile = get_runtime().config.profile(profile_id)
+        uid = ""
+        if not profile.get("dry_run", True):
+            client = await get_runtime().active_client(profile_id)
+            uid = client.credentials.uid
         await get_runtime().deliver(
+            account_uid=uid,
             event_id=None,
             route=route,
             content=text,

@@ -70,8 +70,9 @@ async def test_runtime_dry_run_can_remain_replayable(tmp_path, fake_config) -> N
         "SELECT status, next_retry_at FROM incoming_events WHERE id = ?",
         (event_id,),
     )
-    assert row["status"] == EventState.RETRY_WAIT.value
-    assert row["next_retry_at"] > time.time()
+    assert row["status"] == EventState.DRAFT.value
+    assert row["next_retry_at"] is None
+    assert await runtime.repository.due_retry_events() == []
     await runtime.close()
 
 
@@ -369,7 +370,8 @@ class FakeSendingClient:
         self.comments = []
         self.send_calls = 0
 
-    async def send_comment(self, route, content):
+    async def send_comment(self, route, content, *, before_write):
+        before_write()
         self.send_calls += 1
         if self.error:
             raise self.error
@@ -380,6 +382,7 @@ class FakeSendingClient:
 
 
 async def test_runtime_real_delivery_confirms_self_comment(tmp_path, fake_config) -> None:
+    fake_config["profiles"][0]["dry_run"] = False
     runtime = RuntimeServices(fake_config, tmp_path)
     await runtime.ensure_started()
     event_id = await runtime.repository.claim_event(notification())
@@ -401,6 +404,7 @@ async def test_runtime_real_delivery_confirms_self_comment(tmp_path, fake_config
 
 
 async def test_runtime_send_unknown_never_blindly_retries(tmp_path, fake_config) -> None:
+    fake_config["profiles"][0]["dry_run"] = False
     runtime = RuntimeServices(fake_config, tmp_path)
     await runtime.ensure_started()
     event_id = await runtime.repository.claim_event(notification())
@@ -434,6 +438,7 @@ async def test_runtime_upstream_failed_is_terminal_and_never_resent(
     fake_config,
     category,
 ) -> None:
+    fake_config["profiles"][0]["dry_run"] = False
     runtime = RuntimeServices(fake_config, tmp_path)
     await runtime.ensure_started()
     event_id = await runtime.repository.claim_event(notification())
@@ -482,6 +487,7 @@ async def test_runtime_upstream_failed_is_terminal_and_never_resent(
 async def test_runtime_ambiguous_response_blocks_second_post(
     tmp_path, fake_config, category
 ) -> None:
+    fake_config["profiles"][0]["dry_run"] = False
     runtime = RuntimeServices(fake_config, tmp_path)
     await runtime.ensure_started()
     event_id = await runtime.repository.claim_event(notification())
@@ -521,6 +527,7 @@ async def test_runtime_ambiguous_response_blocks_second_post(
 async def test_runtime_timeout_is_confirmed_only_by_recent_matching_comment(
     tmp_path, fake_config, root_id, parent_id, wire_route
 ) -> None:
+    fake_config["profiles"][0]["dry_run"] = False
     runtime = RuntimeServices(fake_config, tmp_path)
     await runtime.ensure_started()
     event_id = await runtime.repository.claim_event(notification())
@@ -571,6 +578,7 @@ async def test_runtime_timeout_is_confirmed_only_by_recent_matching_comment(
 async def test_runtime_never_confirms_comment_with_wrong_or_missing_target(
     tmp_path, fake_config, overrides
 ) -> None:
+    fake_config["profiles"][0]["dry_run"] = False
     runtime = RuntimeServices(fake_config, tmp_path)
     await runtime.ensure_started()
     event_id = await runtime.repository.claim_event(notification())

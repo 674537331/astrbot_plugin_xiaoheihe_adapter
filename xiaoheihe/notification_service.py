@@ -14,6 +14,7 @@ from .api_client import XiaoheiheApiClient, XiaoheiheApiError
 from .context_builder import BuiltContext, ContextBuilder
 from .logging_service import LoggingService
 from .models import EventState, Notification, NotificationType, PermissionDecision
+from .parsers import parse_notifications
 from .permission_service import PermissionService
 from .repository import Repository
 from .task_manager import TaskManager
@@ -55,6 +56,7 @@ class NotificationService:
         self._recovery_ids: dict[str, int] = {}
         self._floor_locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
         self._poll_summary_signatures: dict[str, tuple[Any, ...]] = {}
+        self._backfill_turn: set[str] = set()
         self._sequence = itertools.count()
         self._stop = asyncio.Event()
 
@@ -119,8 +121,19 @@ class NotificationService:
             event_types.append(NotificationType.MENTION)
         if self.profile.get("poll_replies", True):
             event_types.append(NotificationType.REPLY)
+        failure = None
         for event_type in event_types:
-            await self._poll_event_type(event_type)
+            try:
+                await self._poll_event_type(event_type)
+            except Exception as exc:
+                if getattr(exc, "status_code", None) in {401, 403, 429}:
+                    raise
+                self.logger.emit(
+                    "WARNING", f"{event_type.value} 通知读取失败: {exc}", profile_id=self.profile_id
+                )
+                failure = exc
+        if failure is not None:
+            raise failure
 
     async def _poll_event_type(self, event_type: NotificationType) -> None:
         stored_cursor = await self.repository.notification_cursor(
@@ -138,6 +151,23 @@ class NotificationService:
         page_size = int(self.config["polling"]["page_size"])
         pages_used = 0
 
+        kind = event_type.value
+        initial = await self.repository.notification_backfill(self.profile_id, kind + ":initial")
+        gap = await self.repository.notification_backfill(self.profile_id, kind)
+        if not first_observation and (initial or gap):
+            if max_pages == 1:
+                if kind in self._backfill_turn:
+                    self._backfill_turn.discard(kind)
+                    if initial:
+                        await self._initial_page(event_type, initial, page_size)
+                    else:
+                        await self._poll_backfill(event_type, page_budget=1)
+                    return
+                self._backfill_turn.add(kind)
+            elif initial:
+                await self._initial_page(event_type, initial, page_size)
+                max_pages -= 1
+
         for page_index in range(1, max_pages + 1):
             pages_used = page_index
             page = await self.client.fetch_notifications(
@@ -153,32 +183,37 @@ class NotificationService:
 
             if first_observation:
                 if page_index == 1:
-                    await self.repository.initialize_notification_cursor(
-                        self.profile_id,
-                        event_type.value,
-                        newest_event_id,
+                    await self.repository.start_initial_scan(
+                        self.profile_id, kind, newest_event_id, remaining_backfill
                     )
                     self.logger.emit(
                         "INFO",
-                        f"{event_type.value} 通知历史基线已建立",
+                        f"{kind} 通知历史基线已建立",
                         profile_id=self.profile_id,
                         details={
                             "latest_event_id": newest_event_id,
                             "initial_backfill_count": remaining_backfill,
                         },
                     )
-                for notification in notifications:
-                    if remaining_backfill <= 0:
-                        break
+                if not remaining_backfill:
+                    return
+                for notification in notifications[:remaining_backfill]:
+                    if not await self._accept(notification):
+                        return
                     remaining_backfill -= 1
-                    queued = await self.enqueue(notification)
-                    if not queued and not await self.repository.event_exists(
-                        notification.profile_id,
-                        notification.external_event_id,
-                    ):
-                        all_new_events_durable = False
-                if remaining_backfill <= 0:
-                    break
+                page_cursor = str(
+                    _notification_offset(page.next_cursor, fallback=pages_used * page_size)
+                )
+                await self.repository.save_initial_scan(
+                    self.profile_id,
+                    kind,
+                    int(page_cursor),
+                    remaining_backfill if page.has_more else 0,
+                    notifications[-1].external_event_id if notifications else newest_event_id,
+                )
+                if not remaining_backfill or not page.has_more:
+                    return
+                continue
             else:
                 for notification in notifications:
                     if _event_at_or_before(
@@ -187,11 +222,7 @@ class NotificationService:
                     ):
                         boundary_reached = True
                         break
-                    queued = await self.enqueue(notification)
-                    if not queued and not await self.repository.event_exists(
-                        notification.profile_id,
-                        notification.external_event_id,
-                    ):
+                    if not await self._accept(notification):
                         all_new_events_durable = False
                 if boundary_reached:
                     break
@@ -245,6 +276,43 @@ class NotificationService:
         if remaining_pages:
             await self._poll_backfill(event_type, page_budget=remaining_pages)
 
+    async def _accept(self, notification: Notification) -> bool:
+        return await self.enqueue(notification) or await self.repository.event_exists(
+            notification.profile_id,
+            notification.external_event_id,
+            notification.external_comment_id,
+        )
+
+    async def _initial_page(
+        self, event_type: NotificationType, state: dict, page_size: int
+    ) -> None:
+        offset = int(state["next_offset"])
+        remaining = int(state["remaining"])
+        anchor = str(state["anchor_id"])
+        page = await self.client.fetch_notifications(
+            event_type, cursor=str(offset), page=offset // page_size + 1, page_size=page_size
+        )
+        for item in page.items:
+            n = item["notification"]
+            if offset and anchor and _event_at_or_before(anchor, n.external_event_id):
+                continue
+            if not await self._accept(n):
+                return
+            remaining -= 1
+            anchor = n.external_event_id
+            if remaining <= 0:
+                break
+        next_offset = _notification_offset(page.next_cursor, fallback=offset + page_size)
+        if page.has_more and next_offset <= offset:
+            return
+        await self.repository.save_initial_scan(
+            self.profile_id,
+            event_type.value,
+            next_offset,
+            remaining if page.has_more else 0,
+            anchor,
+        )
+
     async def _poll_backfill(
         self,
         event_type: NotificationType,
@@ -281,11 +349,7 @@ class NotificationService:
                 ):
                     boundary_reached = True
                     break
-                queued = await self.enqueue(notification)
-                if not queued and not await self.repository.event_exists(
-                    notification.profile_id,
-                    notification.external_event_id,
-                ):
+                if not await self._accept(notification):
                     all_events_durable = False
             if boundary_reached:
                 break
@@ -374,9 +438,27 @@ class NotificationService:
             return False
         event_id = self._recovery_ids.get(event_key) if recovered else None
         if not recovered:
+            if (
+                not notification.delivery_mode
+                and notification.event_type is not NotificationType.PROACTIVE_FEED
+            ):
+                notification.delivery_mode = (
+                    "simulate" if self.profile.get("dry_run", True) else "reply"
+                )
+            if not notification.account_uid:
+                notification.account_uid = str(
+                    getattr(getattr(self.client, "credentials", None), "uid", "")
+                )
             event_id = await self.repository.claim_event(notification)
             if event_id is None:
                 event_id = await self.repository.claim_retry_event(notification)
+                if event_id is not None:
+                    # A fresh upstream copy must never replace persisted retry constraints.
+                    original = await self.repository.db.fetchone(
+                        "SELECT * FROM incoming_events WHERE id=?", (event_id,)
+                    )
+                    notification = _notification_from_row(dict(original), self.profile_id)
+                    uid = notification.sender_runtime_id
             if event_id is None:
                 return False
         if self._pending_per_user[uid] >= self._max_per_user:
@@ -420,6 +502,7 @@ class NotificationService:
         decision = self.permissions.decide(notification)
         priority = 0 if decision.is_owner else 10
         try:
+            notification.queued_at = time.monotonic()
             self._queue.put_nowait((priority, next(self._sequence), notification))
         except asyncio.QueueFull:
             if event_id is not None:
@@ -463,6 +546,14 @@ class NotificationService:
             event_id = int(row["id"])
             status = str(row["status"])
             outgoing = await self.repository.latest_outgoing_for_event(event_id)
+            if outgoing and (
+                (
+                    outgoing["status"] == "retry_wait"
+                    and (row["event_type"] != "proactive_feed" or row["delivery_mode"] == "direct")
+                )
+                or (row["delivery_mode"] == "draft" and outgoing["status"] in {"dry_run", "failed"})
+            ):
+                outgoing = None
             if outgoing is not None:
                 outgoing_status = str(outgoing.get("status") or "")
                 if outgoing_status == EventState.SENT.value:
@@ -595,17 +686,38 @@ class NotificationService:
                 should_filter=True,
             )
             return
+        if (
+            notification.event_type is NotificationType.PROACTIVE_FEED
+            and notification.delivery_mode
+            not in {"review", "simulate_review", "simulate", "direct", "draft"}
+        ):
+            await self.repository.mark_event(
+                event_id, EventState.DEAD_LETTER, error="旧主动任务缺少发送策略，已停止自动分发"
+            )
+            return
         try:
+            started = time.monotonic()
+            notification.queue_ms = round((started - (notification.queued_at or started)) * 1000)
             context = await self.context_builder.build(
                 notification,
                 self.client,
             )
+            notification.read_ms = round((time.monotonic() - started) * 1000)
             await self.repository.mark_event(event_id, EventState.CONTEXT_READY)
+            wait_started = time.monotonic()
             async with self._floor_lock(notification.route.session_id):
+                notification.queue_ms += round((time.monotonic() - wait_started) * 1000)
                 await self.repository.record_session(notification.route)
                 await self.repository.mark_event(event_id, EventState.DISPATCHED)
                 await self.dispatch(event_id, notification, context, decision)
         except asyncio.CancelledError as exc:
+            # An event already handed to AstrBot can outlive the poller.
+            if (
+                await self.repository.db.fetchone(
+                    "SELECT status FROM incoming_events WHERE id=?", (event_id,)
+                )
+            )["status"] == EventState.DISPATCHED.value:
+                raise
             await self.repository.schedule_retry(
                 event_id,
                 str(exc) or "事件处理任务被取消",
@@ -617,6 +729,7 @@ class NotificationService:
                 event_id,
                 str(exc),
                 max_retries=int(self.config["reply"]["max_retries"]),
+                retry_after=getattr(exc, "retry_after", 0) or 0,
             )
             raise
 
@@ -731,8 +844,25 @@ def _notification_from_row(row: dict[str, Any], profile_id: str) -> Notification
     timing = raw.get("_adapter_timing", {})
     timing = timing if isinstance(timing, dict) else {}
     discovered_at = float(row["discovered_at"])
+    details = raw.get("_adapter_notification")
+    if not isinstance(details, dict):
+        # Older releases stored only the upstream packet.
+        details = raw
+        with suppress(ValueError, TypeError, KeyError):
+            page = parse_notifications(
+                profile_id, {"result": {"messages": [raw]}}, NotificationType(row["event_type"])
+            )
+            if page.items:
+                parsed = page.items[0]["notification"]
+                details = {
+                    "post_author_uid": parsed.post_author_uid,
+                    "image_urls": parsed.image_urls,
+                    "explicit_wake": parsed.explicit_wake,
+                }
     return Notification(
         profile_id=profile_id,
+        delivery_mode=str(row.get("delivery_mode") or ""),
+        account_uid=str(row.get("account_uid") or ""),
         external_event_id=str(row["external_event_id"]),
         external_comment_id=str(row["external_comment_id"]),
         notification_id=str(row["notification_id"]),
@@ -745,9 +875,11 @@ def _notification_from_row(row: dict[str, Any], profile_id: str) -> Notification
         content=str(row.get("content") or ""),
         created_at=_safe_time(timing.get("source_created_at"), discovered_at),
         observed_at=_safe_time(timing.get("observed_at"), discovered_at),
-        post_author_uid=str(raw.get("post_author_uid", "")),
-        explicit_wake=True,
-        image_urls=[str(value) for value in raw.get("image_urls", []) if isinstance(value, str)],
+        post_author_uid=str(details.get("post_author_uid", "")),
+        explicit_wake=bool(details.get("explicit_wake", True)),
+        image_urls=[
+            str(value) for value in (details.get("image_urls") or []) if isinstance(value, str)
+        ],
         raw=raw,
     )
 

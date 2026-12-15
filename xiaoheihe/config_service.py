@@ -143,6 +143,8 @@ class ConfigService:
     def __init__(self, config: MutableMapping[str, Any]) -> None:
         self._config = config
         self._lock = asyncio.Lock()
+        self.revision = 0
+        self.changed_profiles: set[str] = set()
         self._callbacks: list[RestartCallback] = []
         source = copy.deepcopy(dict(config))
         self._normalize_legacy(source)
@@ -199,12 +201,22 @@ class ConfigService:
         async with self._lock:
             previous = self.snapshot()
             changed = {key for key in DEFAULT_CONFIG if previous.get(key) != candidate.get(key)}
+            if not changed:
+                return changed
+            old_profiles = {p["profile_id"]: p for p in previous["profiles"]}
+            new_profiles = {p["profile_id"]: p for p in candidate["profiles"]}
+            self.changed_profiles = {
+                k
+                for k in old_profiles.keys() | new_profiles.keys()
+                if old_profiles.get(k) != new_profiles.get(k)
+            }
             self._replace_in_place(candidate)
             try:
                 save = getattr(self._config, "save_config", None)
                 if not callable(save):
                     raise ConfigValidationError("AstrBotConfig 缺少 save_config()")
                 save()
+                self.revision += 1
             except BaseException:
                 self._replace_in_place(previous)
                 raise
@@ -231,6 +243,15 @@ class ConfigService:
             if value is not None and not isinstance(value, (str, int)):
                 raise ConfigValidationError(f"{profile_id}.owner_uid 必须是 UID 字符串")
 
+        for group in ("reply", "proactive_feed", "permissions", "context"):
+            section = _object(config, group)
+            for name, value in DEFAULT_CONFIG[group].items():
+                if isinstance(value, bool) and not isinstance(section.get(name), bool):
+                    raise ConfigValidationError(f"{group}.{name} 必须是布尔值")
+        for profile in profiles:
+            for name in ("enabled", "dry_run", "poll_mentions", "poll_replies"):
+                if name in profile and not isinstance(profile[name], bool):
+                    raise ConfigValidationError(f"{name} 必须是布尔值")
         polling = _object(config, "polling")
         _bounded_int(polling, "poll_interval_seconds", 30, 86400)
         _bounded_int(polling, "max_pages_per_poll", 1, 20)

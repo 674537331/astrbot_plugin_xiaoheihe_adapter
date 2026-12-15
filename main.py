@@ -27,6 +27,7 @@ from .xiaoheihe.context_compression import (
     render_image_context,
 )
 from .xiaoheihe.context_relevance import image_source_priority, should_preserve_original_post
+from .xiaoheihe.metrics import ImageCalls, ReplyMetrics, elapsed
 from .xiaoheihe.models import ContentOwnerRole, ImageAttribution
 from .xiaoheihe.provider_routing import (
     ProviderRoutePlan,
@@ -133,6 +134,7 @@ class XiaoheiheAdapterPlugin(Star):
         self.runtime = RuntimeServices(config, data_dir)
         self._image_caption_cache: OrderedDict[str, ImageCaptionCacheEntry] = OrderedDict()
         self._image_caption_cache_lock = asyncio.Lock()
+        self._image_calls = ImageCalls()
         self._provider_route_signatures: dict[str, tuple[object, ...]] = {}
         bind_runtime(self.runtime)
         self.web = (
@@ -1108,6 +1110,9 @@ class XiaoheiheAdapterPlugin(Star):
             # descriptions so low-capability chat models see the priority rule last.
             request.extra_user_content_parts.append(TextPart(text=focus_context).mark_as_temp())
 
+        if hasattr(event, "reply_metrics"):
+            event.reply_metrics.model_start = time.monotonic()
+
     async def _compress_thread_context(
         self,
         event: AstrMessageEvent,
@@ -1173,6 +1178,9 @@ class XiaoheiheAdapterPlugin(Star):
                 "configured_timeout_seconds": timeout,
                 "attempt_timeout_seconds": round(remaining_seconds, 3),
             }
+            metrics = getattr(event, "reply_metrics", None)
+            if metrics:
+                metrics.compress_calls += 1
             try:
                 response = await asyncio.wait_for(
                     provider.text_chat(
@@ -1182,6 +1190,8 @@ class XiaoheiheAdapterPlugin(Star):
                     ),
                     timeout=remaining_seconds,
                 )
+                if metrics:
+                    metrics.usage(response)
                 result = parse_thread_compression(
                     str(getattr(response, "completion_text", "") or ""),
                     post_chars=post_chars,
@@ -1224,7 +1234,10 @@ class XiaoheiheAdapterPlugin(Star):
                         "elapsed_ms": round((time.monotonic() - attempt_started) * 1000),
                     },
                 )
-                continue
+                break
+            finally:
+                if metrics:
+                    metrics.compress_ms = (metrics.compress_ms or 0) + elapsed(attempt_started)
             self.runtime.report_auxiliary_provider_success(
                 profile_id,
                 "context",
@@ -1769,6 +1782,8 @@ class XiaoheiheAdapterPlugin(Star):
                     },
                 )
         if cached:
+            if hasattr(event, "reply_metrics"):
+                event.reply_metrics.image_hits += 1
             caption = clean_untrusted_text(cached.caption, max_chars=max_chars)
             self.runtime.logging.emit(
                 "DEBUG",
@@ -1869,8 +1884,24 @@ class XiaoheiheAdapterPlugin(Star):
             },
         )
         try:
-            response = await asyncio.wait_for(
-                text_chat(
+            share_key = None
+            if source == "original_post" and post_id:
+                share_key = (
+                    profile_id,
+                    post_id,
+                    source,
+                    self._image_fingerprint(urls),
+                    attribution.owner_uid,
+                    attribution.owner_role,
+                    attribution.owner_identity_key,
+                    attribution.owner_nickname,
+                    provider_label,
+                    model,
+                    canonical_max_chars,
+                )
+            response = await self._image_calls.run(
+                share_key,
+                lambda: text_chat(
                     prompt=build_image_compression_prompt(
                         source=source,
                         max_chars=canonical_max_chars,
@@ -1884,7 +1915,8 @@ class XiaoheiheAdapterPlugin(Star):
                     persist=False,
                     request_max_retries=1,
                 ),
-                timeout=call_timeout,
+                budget_seconds=call_timeout,
+                metrics=getattr(event, "reply_metrics", None) or ReplyMetrics(),
             )
             caption = clean_untrusted_text(
                 str(getattr(response, "completion_text", "") or ""),
@@ -2506,6 +2538,8 @@ class XiaoheiheAdapterPlugin(Star):
                             **self._image_url_diagnostics(post_urls),
                         },
                     )
+                    if hasattr(event, "reply_metrics"):
+                        event.reply_metrics.image_hits += 1
                     return cached
                 if self.runtime.started:
                     record = await self.runtime.repository.visual_context_for_post(
@@ -2592,6 +2626,8 @@ class XiaoheiheAdapterPlugin(Star):
                 owner_role=entry.owner_role,
                 owner_identity_key=entry.owner_identity_key,
             )
+        if hasattr(event, "reply_metrics"):
+            event.reply_metrics.image_hits += 1
         self._set_event_extra(event, "xiaoheihe_cached_visual_caption", entry.caption)
         self._set_event_extra(
             event,
@@ -3236,7 +3272,12 @@ class XiaoheiheAdapterPlugin(Star):
     ) -> None:
         if event.get_platform_name() != "xiaoheihe":
             return
-        if response.role != "assistant" or response.is_chunk:
+        if response.is_chunk:
+            return
+        metrics = getattr(event, "reply_metrics", None)
+        if metrics:
+            metrics.main_response(response)
+        if response.role != "assistant":
             return
         text = str(response.completion_text or "").strip()
         if text:
@@ -3269,6 +3310,7 @@ class XiaoheiheAdapterPlugin(Star):
             mark_done(final_text)
 
     async def terminate(self) -> None:
+        await self._image_calls.close()
         async with self._image_caption_cache_lock:
             self._image_caption_cache.clear()
         self._provider_route_signatures.clear()

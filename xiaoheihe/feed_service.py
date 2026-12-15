@@ -6,7 +6,7 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from .api_client import SendUncertainError, XiaoheiheApiClient
+from .api_client import SendUncertainError, XiaoheiheApiClient, XiaoheiheApiError
 from .models import Notification, NotificationType, RoutingTarget
 from .repository import Repository
 from .security import clean_untrusted_text, sanitize_reply_text
@@ -40,6 +40,12 @@ def _number(value: Any) -> float:
         return float(value or 0)
     except (TypeError, ValueError):
         return 0.0
+
+
+def feed_mode(settings: dict[str, Any]) -> str:
+    if settings.get("dry_run", True):
+        return "simulate_review" if settings.get("review_required", True) else "simulate"
+    return "review" if settings.get("review_required", True) else "direct"
 
 
 class FeedService:
@@ -136,6 +142,8 @@ class FeedService:
                 external_comment_id=f"feed:{post_id}",
                 notification_id=f"feed:{post_id}",
                 event_type=NotificationType.PROACTIVE_FEED,
+                delivery_mode=feed_mode(feed_config),
+                account_uid=str(getattr(getattr(self.client, "credentials", None), "uid", "")),
                 sender_uid=author_uid,
                 sender_nickname=str(author.get("nickname", author.get("username", ""))),
                 post_id=post_id,
@@ -269,18 +277,38 @@ class FeedService:
                 return False
         return not self._keywords or any(keyword in text.casefold() for keyword in self._keywords)
 
-    async def approve(self, candidate_id: int, edited_text: str | None = None) -> str:
+    async def approve(
+        self, candidate_id: int, edited_text: str | None = None, *, preview: dict | None = None
+    ) -> str:
         async with self._approval_lock:
             candidate = await self.repository.feed_candidate(candidate_id)
             if not candidate:
                 raise ValueError("候选不存在")
-            if candidate["status"] not in {"pending", "approved"}:
+            if preview is not None and candidate != preview:
+                raise ValueError("候选已变化，请重新预览")
+            if candidate["status"] != "pending":
                 raise ValueError("候选已处理")
+            if candidate["profile_id"] != self.profile_id:
+                raise ValueError("候选账号不匹配")
+            if not self.config["proactive_feed"].get("enabled") or not any(
+                p.get("profile_id") == self.profile_id and p.get("enabled", True)
+                for p in self.config["profiles"]
+            ):
+                raise ValueError("账号档案或主动刷帖已禁用")
+            uid = getattr(getattr(self.client, "credentials", None), "uid", "")
+            if candidate["account_uid"] and candidate["account_uid"] != uid:
+                raise ValueError("候选登录账号已切换")
+            if candidate["retry_after"] > time.time():
+                raise ValueError("仍在限流等待期，请稍后重新确认")
             text = sanitize_reply_text(
-                edited_text or candidate.get("edited_text") or candidate["generated_text"],
+                edited_text
+                if edited_text is not None
+                else candidate.get("edited_text") or candidate["generated_text"],
                 int(self.config["reply"]["max_reply_chars"]),
             )
-            if self.config["proactive_feed"].get("dry_run", True):
+            if preview is not None and text != edited_text:
+                raise ValueError("正文格式已变化，请重新预览")
+            if candidate["simulation_only"] or self.config["proactive_feed"].get("dry_run", True):
                 changed = await self.repository.review_feed_candidate(
                     candidate_id,
                     "approved",
@@ -322,6 +350,18 @@ class FeedService:
                     text,
                 )
                 raise
+            except XiaoheiheApiError as exc:
+                if exc.category in {"rate_limited", "policy_changed"}:
+                    delay = max(30, exc.retry_after or 0) if exc.category == "rate_limited" else 0
+                    await self.repository.db.execute(
+                        """UPDATE feed_candidates SET status='pending',edited_text=?,
+                               reviewed_at=?,retry_after=?
+                           WHERE id=? AND status='sending'""",
+                        (text, time.time(), time.time() + delay, candidate_id),
+                    )
+                else:
+                    await self.repository.finish_feed_candidate_send(candidate_id, "failed", text)
+                raise
             except Exception:
                 await self.repository.finish_feed_candidate_send(
                     candidate_id,
@@ -342,10 +382,4 @@ class FeedService:
         return await self.repository.reject_feed_candidate(candidate_id)
 
     async def reject_expired(self, cutoff_timestamp: float) -> int:
-        candidates = await self.repository.list_feed_candidates(status="pending", limit=500)
-        count = 0
-        for candidate in candidates:
-            if float(candidate["created_at"]) < cutoff_timestamp:
-                if await self.repository.review_feed_candidate(int(candidate["id"]), "expired"):
-                    count += 1
-        return count
+        return await self.repository.expire_candidates(cutoff_timestamp)

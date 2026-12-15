@@ -12,6 +12,7 @@ from .models import EventState, Notification, RoutingTarget
 from .security import redact_data, redact_text
 
 FINAL_STATES = {
+    EventState.DRAFT.value,
     EventState.SENT.value,
     EventState.DRY_RUN.value,
     EventState.IGNORED.value,
@@ -32,6 +33,11 @@ class Repository:
             "source_created_at": notification.created_at,
             "observed_at": observed_at,
         }
+        raw["_adapter_notification"] = {
+            "post_author_uid": notification.post_author_uid,
+            "explicit_wake": notification.explicit_wake,
+            "image_urls": notification.image_urls[:20],
+        }
         raw["_adapter_identity"] = {
             "sender_uid_verified": notification.sender_uid_verified,
             "sender_identity_key": notification.sender_identity_key,
@@ -48,8 +54,9 @@ class Repository:
                     profile_id, external_event_id, external_comment_id,
                     notification_id, event_type, status, sender_uid,
                     sender_nickname, post_id, root_comment_id, parent_comment_id,
-                    content, raw_json, discovered_at, claimed_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    content, raw_json, discovered_at, claimed_at, updated_at,
+                    delivery_mode, account_uid
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     notification.profile_id,
@@ -68,6 +75,8 @@ class Repository:
                     observed_at,
                     now,
                     now,
+                    notification.delivery_mode,
+                    notification.account_uid,
                 ),
             )
             if cursor.rowcount != 1:
@@ -88,7 +97,8 @@ class Repository:
             cursor = await connection.execute(
                 """
                 UPDATE incoming_events
-                SET status = 'claimed', claimed_at = ?, updated_at = ?, error = ''
+                SET status = 'claimed', claimed_at = ?, updated_at = ?,
+                    retry_reason = error, error = '', next_retry_at = NULL
                 WHERE profile_id = ? AND external_event_id = ?
                   AND status = 'retry_wait'
                   AND COALESCE(next_retry_at, 0) <= ?
@@ -129,13 +139,15 @@ class Repository:
             and float(row["next_retry_at"] or 0) <= time.time()
         )
 
-    async def event_exists(self, profile_id: str, external_event_id: str) -> bool:
+    async def event_exists(
+        self, profile_id: str, external_event_id: str, comment_id: str = ""
+    ) -> bool:
         row = await self.db.fetchone(
             """
-            SELECT 1 FROM incoming_events
-            WHERE profile_id = ? AND external_event_id = ?
+            SELECT 1 FROM incoming_events WHERE profile_id = ? AND
+            (external_event_id = ? OR (? != '' AND external_comment_id = ?))
             """,
-            (profile_id, external_event_id),
+            (profile_id, external_event_id, comment_id, comment_id),
         )
         return row is not None
 
@@ -170,6 +182,39 @@ class Repository:
         )
         return cursor.rowcount == 1
 
+    async def start_initial_scan(
+        self,
+        profile: str,
+        kind: str,
+        newest: str,
+        count: int,
+    ) -> None:
+        now = time.time()
+        async with self.db.transaction() as db:
+            changed = await db.execute(
+                "INSERT OR IGNORE INTO notification_cursors VALUES (?, ?, ?, ?, ?)",
+                (profile, kind, newest, now, now),
+            )
+            if changed.rowcount and count:
+                await db.execute(
+                    """INSERT OR IGNORE INTO notification_backfills
+                    (profile_id,event_type,boundary_event_id,next_offset,started_at,updated_at,
+                     remaining,anchor_id) VALUES (?,?,'',0,?,?,?,?)""",
+                    (profile, kind + ":initial", now, now, count, newest),
+                )
+
+    async def save_initial_scan(
+        self, profile: str, kind: str, offset: int, remaining: int, anchor: str
+    ) -> None:
+        if remaining <= 0:
+            await self.clear_notification_backfill(profile, kind + ":initial", "")
+            return
+        await self.db.execute(
+            """UPDATE notification_backfills SET next_offset=?,remaining=?,
+               anchor_id=?,updated_at=? WHERE profile_id=? AND event_type=?""",
+            (offset, remaining, anchor, time.time(), profile, kind + ":initial"),
+        )
+
     async def advance_notification_cursor(
         self,
         profile_id: str,
@@ -200,7 +245,7 @@ class Repository:
     ) -> dict[str, Any] | None:
         row = await self.db.fetchone(
             """
-            SELECT boundary_event_id, next_offset, started_at, updated_at
+            SELECT boundary_event_id, next_offset, started_at, updated_at, remaining, anchor_id
             FROM notification_backfills
             WHERE profile_id = ? AND event_type = ?
             """,
@@ -364,6 +409,7 @@ class Repository:
         error: str,
         *,
         max_retries: int,
+        retry_after: float = 0,
     ) -> EventState:
         now = time.time()
         async with self.db.transaction() as connection:
@@ -376,6 +422,7 @@ class Repository:
                 raise ValueError("待重试事件不存在")
             current_state = str(row["status"])
             if current_state in {
+                EventState.DRAFT.value,
                 EventState.RETRY_WAIT.value,
                 EventState.SEND_UNKNOWN.value,
                 EventState.SENT.value,
@@ -396,7 +443,7 @@ class Repository:
                     (redact_text(error)[:2000], now, now, event_id),
                 )
                 return EventState.DEAD_LETTER
-            delay = min(1800, 30 * (2**retry_count))
+            delay = max(retry_after, min(1800, 30 * (2**retry_count)))
             await connection.execute(
                 """
                 UPDATE incoming_events
@@ -1001,6 +1048,7 @@ class Repository:
     async def list_events(
         self,
         *,
+        profile_id: str = "",
         status: str = "",
         uid: str = "",
         post_id: str = "",
@@ -1012,6 +1060,9 @@ class Repository:
     ) -> dict[str, Any]:
         where = ["1 = 1"]
         parameters: list[Any] = []
+        if profile_id:
+            where.append("profile_id = ?")
+            parameters.append(profile_id)
         valid_status = {state.value for state in EventState}
         if status:
             if status not in valid_status:
@@ -1049,7 +1100,9 @@ class Repository:
                    content, reply_text, error, should_filter, discovered_at,
                    updated_at, completed_at,
                    COALESCE(completed_at, updated_at, discovered_at) AS event_time,
-                   generated_ms, retry_count, next_retry_at
+                   generated_ms, retry_count, next_retry_at, delivery_mode, retry_reason,
+                   (SELECT id FROM reply_runs WHERE event_id=incoming_events.id
+                    ORDER BY id DESC LIMIT 1) AS last_run_id
             FROM incoming_events
             WHERE {predicate}
             ORDER BY COALESCE(completed_at, updated_at, discovered_at) DESC
@@ -1057,12 +1110,52 @@ class Repository:
             """,
             (*parameters, safe_size, (safe_page - 1) * safe_size),
         )
+        items = [dict(row) for row in rows]
+        run_ids = [item["last_run_id"] for item in items if item["last_run_id"]]
+        runs = {}
+        if run_ids:
+            placeholders = ",".join("?" for _ in run_ids)
+            runs = {
+                row["id"]: dict(row)
+                for row in await self.db.fetchall(
+                    f"SELECT * FROM reply_runs WHERE id IN ({placeholders})", run_ids
+                )
+            }
+        for item in items:
+            item["metrics"] = runs.get(item.pop("last_run_id"))
+            item["failure_category"] = failure_category(item["status"], item["error"])
         return {
-            "items": [dict(row) for row in rows],
+            "items": items,
             "total": int(count_row["count"]) if count_row else 0,
             "page": safe_page,
             "page_size": safe_size,
         }
+
+    async def queue_draft(self, event_id: int, profile_id: str, updated_at: float) -> bool:
+        now = time.time()
+        cursor = await self.db.execute(
+            """UPDATE incoming_events
+            SET delivery_mode='draft',status='retry_wait',next_retry_at=?,updated_at=?,
+                completed_at=NULL,error='',retry_count=0
+            WHERE id=? AND profile_id=? AND updated_at=? AND content IS NOT NULL
+              AND status IN ('draft','dry_run','dead_letter')
+              AND NOT EXISTS (
+                SELECT 1 FROM outgoing_replies o WHERE o.incoming_event_id=incoming_events.id
+                  AND o.status IN ('sending','send_unknown','sent'))
+              AND NOT EXISTS (
+                SELECT 1 FROM feed_candidates f WHERE f.incoming_event_id=incoming_events.id
+                AND f.status IN ('pending','sending','send_unknown','sent'))""",
+            (now, now, event_id, profile_id, updated_at),
+        )
+        return cursor.rowcount == 1
+
+    async def expire_candidates(self, cutoff: float) -> int:
+        changed = await self.db.execute(
+            """UPDATE feed_candidates SET status='expired',reviewed_at=?
+               WHERE status='pending' AND created_at<?""",
+            (time.time(), cutoff),
+        )
+        return max(0, changed.rowcount)
 
     async def create_feed_candidate(
         self,
@@ -1073,13 +1166,15 @@ class Repository:
         text: str,
         reason: str,
         incoming_event_id: int | None = None,
+        account_uid: str = "",
+        simulation_only: bool = False,
     ) -> int | None:
         cursor = await self.db.execute(
             """
             INSERT OR IGNORE INTO feed_candidates(
                 profile_id, post_id, post_title, post_author_uid,
-                generated_text, reason, incoming_event_id, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                generated_text, reason, incoming_event_id, created_at, account_uid, simulation_only
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 profile_id,
@@ -1090,6 +1185,8 @@ class Repository:
                 reason,
                 incoming_event_id,
                 time.time(),
+                account_uid,
+                int(simulation_only),
             ),
         )
         return int(cursor.lastrowid) if cursor.rowcount == 1 else None
@@ -1151,7 +1248,7 @@ class Repository:
             """
             UPDATE feed_candidates
             SET status = ?, edited_text = COALESCE(?, edited_text), reviewed_at = ?
-            WHERE id = ? AND status IN ('pending', 'approved')
+            WHERE id = ? AND status = 'pending'
             """,
             (status, edited_text, time.time(), candidate_id),
         )
@@ -1178,9 +1275,9 @@ class Repository:
                 """
                 UPDATE feed_candidates
                 SET status = 'sending', edited_text = ?, reviewed_at = ?
-                WHERE id = ? AND status IN ('pending', 'approved')
+                WHERE id = ? AND status = 'pending' AND simulation_only = 0 AND retry_after <= ?
                 """,
-                (edited_text, time.time(), candidate_id),
+                (edited_text, time.time(), candidate_id, time.time()),
             )
             if cursor.rowcount != 1:
                 return None
@@ -1226,6 +1323,16 @@ class Repository:
             SET status = 'send_unknown', reviewed_at = ?
             WHERE status = 'sending'
             """,
+            (time.time(),),
+        )
+        await self.db.execute(
+            """UPDATE incoming_events SET status='send_unknown',next_retry_at=NULL,
+                error='发送过程被中断，请只读核对评论',updated_at=?
+            WHERE status IN ('dispatched','generated','retry_wait') AND (
+                id IN (SELECT incoming_event_id FROM feed_candidates WHERE status='send_unknown')
+                OR id IN (SELECT incoming_event_id FROM outgoing_replies
+                           WHERE status IN ('sending','send_unknown'))
+            )""",
             (time.time(),),
         )
         return max(0, cursor.rowcount)
@@ -1305,7 +1412,8 @@ class Repository:
                 UPDATE incoming_events SET content = NULL, raw_json = NULL
                 WHERE id IN (
                     SELECT id FROM incoming_events
-                    WHERE status = 'dry_run' AND (content IS NOT NULL OR raw_json IS NOT NULL)
+                    WHERE status IN ('dry_run','draft')
+                      AND (content IS NOT NULL OR raw_json IS NOT NULL)
                     ORDER BY completed_at ASC LIMIT ?
                 )
                 """,
@@ -1358,6 +1466,11 @@ class Repository:
                 (now,),
             ),
             (
+                "reply_runs",
+                "SELECT rowid FROM reply_runs WHERE started_at < ?",
+                (now - 90 * day,),
+            ),
+            (
                 "processed_event_keys",
                 "SELECT rowid FROM processed_event_keys WHERE created_at < ?",
                 (dedup_cutoff,),
@@ -1376,7 +1489,7 @@ class Repository:
                 "feed_candidates",
                 """
                 SELECT rowid FROM feed_candidates
-                WHERE status IN ('sent', 'rejected', 'expired', 'failed')
+                WHERE status IN ('sent', 'rejected', 'expired', 'failed','approved')
                   AND created_at < ?
                 """,
                 (dedup_cutoff,),
@@ -1385,7 +1498,7 @@ class Repository:
                 "outgoing_replies",
                 """
                 SELECT rowid FROM outgoing_replies
-                WHERE (status = 'failed' AND attempted_at < ?)
+                WHERE (status IN ('failed','retry_wait') AND attempted_at < ?)
                    OR (status IN ('sent', 'dry_run') AND attempted_at < ?)
                 """,
                 (failure_cutoff, dedup_cutoff),
@@ -1396,7 +1509,7 @@ class Repository:
                 SELECT rowid FROM incoming_events
                 WHERE (
                     (status = 'dead_letter' AND completed_at < ?)
-                    OR (status IN ('sent', 'dry_run', 'ignored') AND completed_at < ?)
+                    OR (status IN ('sent', 'dry_run','draft', 'ignored') AND completed_at < ?)
                 )
                   AND NOT EXISTS (
                       SELECT 1 FROM outgoing_replies
@@ -1441,10 +1554,30 @@ class Repository:
             """
             UPDATE incoming_events
             SET content = NULL, raw_json = NULL
-            WHERE completed_at < ? AND status = 'dry_run'
+            WHERE completed_at < ? AND status IN ('dry_run','draft')
               AND (content IS NOT NULL OR raw_json IS NOT NULL)
             """,
             (dry_run_cutoff,),
+        )
+        copies = await self.db.execute(
+            """UPDATE incoming_events SET reply_text=NULL
+            WHERE reply_text IS NOT NULL AND (
+                (status='sent' AND completed_at<?) OR
+                (status IN ('dry_run','draft','ignored') AND completed_at<?))""",
+            (reply_cutoff, dry_run_cutoff),
+        )
+        simulated = await self.db.execute(
+            """UPDATE outgoing_replies SET content=NULL WHERE status='dry_run'
+               AND attempted_at<? AND content IS NOT NULL""",
+            (dry_run_cutoff,),
+        )
+        candidates = await self.db.execute(
+            """UPDATE feed_candidates SET generated_text='', edited_text=NULL
+            WHERE (generated_text!='' OR edited_text IS NOT NULL) AND (
+               (status='sent' AND reviewed_at<?)
+               OR (status IN ('approved','expired','rejected') AND reviewed_at<?)
+               OR (status='failed' AND reviewed_at<?))""",
+            (reply_cutoff, dry_run_cutoff, current - int(retention["failed_days"]) * 86400),
         )
         replies_cursor = await self.db.execute(
             """
@@ -1455,7 +1588,15 @@ class Repository:
             (reply_cutoff,),
         )
         return sum(
-            max(0, cursor.rowcount) for cursor in (incoming_cursor, dry_run_cursor, replies_cursor)
+            max(0, cursor.rowcount)
+            for cursor in (
+                incoming_cursor,
+                dry_run_cursor,
+                replies_cursor,
+                copies,
+                simulated,
+                candidates,
+            )
         )
 
     async def table_counts(self) -> dict[str, int]:
@@ -1511,6 +1652,27 @@ class Repository:
             "account_states": [dict(row) for row in states],
             "recent_errors": [dict(row) for row in errors],
         }
+
+
+def failure_category(status: str, error: str) -> str:
+    if status == "send_unknown":
+        return "发送待核对"
+    if status == "ignored":
+        return "已过滤"
+    if status not in {"retry_wait", "dead_letter"}:
+        return ""
+    for label, words in (
+        ("账号与权限", ("401", "403", "凭证", "账号", "登录", "策略")),
+        ("限流", ("频率", "限流", "429")),
+        ("队列积压", ("队列", "待处理事件")),
+        ("生成超时", ("推理耗时", "截止时间")),
+        ("发送失败", ("评论", "发送")),
+        ("网络或接口", ("网络", "超时", "timeout", "接口", "响应", "http")),
+        ("生成异常", ("回复", "模型", "astrbot")),
+    ):
+        if any(word in (error or "").lower() for word in words):
+            return label
+    return "其他"
 
 
 def _content_hash(content: str | None) -> str:

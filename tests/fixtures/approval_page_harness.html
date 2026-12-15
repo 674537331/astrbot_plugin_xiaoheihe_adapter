@@ -21,7 +21,7 @@
           if (path === "config/schema") return {};
           if (path === "status") {
             return {
-              version: "v1.3.7",
+              version: "v1.4.0",
               profiles: [],
               adapters: [],
               tasks: [],
@@ -55,6 +55,7 @@
           return {};
         },
         apiPost: async (path, payload) => {
+          if (path.endsWith("/preview")) return { intent: "simulate", revision: "test-only", profile_id: "default", uid: "1", post_id: "123", text: payload.edited_text };
           window.__approvalCalls.push({ path, payload });
           if (path.endsWith("/approve")) return { approved: true, result: "dry_run" };
           return {};
@@ -63,7 +64,7 @@
         unsubscribeSSE: async () => {},
       };
 
-      fetch("/pages/xiaoheihe/index.html?v=1.3.7", { cache: "no-store" })
+      fetch("/pages/xiaoheihe/index.html?v=1.4.0", { cache: "no-store" })
         .then((response) => response.text())
         .then((html) => {
           document.open();

@@ -234,6 +234,10 @@ class RuntimeServices:
         dry_run: bool,
         generated_ms: int | None = None,
         proactive: bool = False,
+        draft_only: bool = False,
+        account_uid: str = "",
+        reviewed: bool = False,
+        expected_revision: int | None = None,
     ) -> dict[str, Any]:
         config = self.config.snapshot()
         text = sanitize_reply_text(content, int(config["reply"]["max_reply_chars"]))
@@ -244,7 +248,7 @@ class RuntimeServices:
                 reply_text=text,
                 generated_ms=generated_ms,
             )
-        if dry_run:
+        if dry_run or draft_only:
             await self.repository.record_outgoing_attempt(
                 route.profile_id,
                 event_id,
@@ -253,18 +257,12 @@ class RuntimeServices:
                 EventState.DRY_RUN.value,
             )
             if event_id is not None:
-                if config["reply"].get("dry_run_mark_processed", True):
-                    await self.repository.mark_event(
-                        event_id,
-                        EventState.DRY_RUN,
-                        reply_text=text,
-                    )
-                else:
-                    await self.repository.defer_event(
-                        event_id,
-                        "模拟运行已生成，但按配置未标记处理完成",
-                        delay_seconds=float(config["polling"]["poll_interval_seconds"]),
-                    )
+                keep_draft = draft_only or not config["reply"].get("dry_run_mark_processed", True)
+                await self.repository.mark_event(
+                    event_id,
+                    EventState.DRAFT if keep_draft else EventState.DRY_RUN,
+                    reply_text=text,
+                )
             return {"status": EventState.DRY_RUN.value, "text": text}
 
         lock = self._floor_lock(route)
@@ -333,6 +331,39 @@ class RuntimeServices:
                             "该事件已有失败的评论发送记录，已阻止再次发送",
                             category="duplicate_send_guard",
                         )
+            account = await self.repository.account_state(route.profile_id)
+
+            def guard():
+                current = self.config.snapshot()
+                enabled = any(
+                    p["profile_id"] == route.profile_id
+                    and p.get("enabled", True)
+                    and (proactive or not p.get("dry_run", True))
+                    for p in current["profiles"]
+                )
+                feed = current["proactive_feed"]
+                if (
+                    not enabled
+                    or (reviewed and text != content)
+                    or getattr(client, "closed", False)
+                    or not client.credentials
+                    or (account_uid and client.credentials.uid != account_uid)
+                    or account.get("status") in {"credential_invalid", "logged_out"}
+                    or float(account.get("circuit_open_until") or 0) > 0
+                    or (expected_revision is not None and self.config.revision != expected_revision)
+                    or (
+                        proactive
+                        and (
+                            not feed["enabled"]
+                            or feed["dry_run"]
+                            or (feed["review_required"] and not reviewed)
+                        )
+                    )
+                ):
+                    raise XiaoheiheApiError(
+                        "账号或发送策略已变更，已停止发布", category="policy_changed"
+                    )
+
             outgoing_id = await self.repository.record_outgoing_attempt(
                 route.profile_id,
                 event_id,
@@ -342,7 +373,8 @@ class RuntimeServices:
             )
             attempted_at = time.time()
             try:
-                result = await client.send_comment(route, text)
+                guard()
+                result = await client.send_comment(route, text, before_write=guard)
             except SendUncertainError as exc:
                 await self.repository.mark_event(
                     event_id, EventState.SEND_UNKNOWN, error=str(exc)
@@ -395,7 +427,9 @@ class RuntimeServices:
                     )
                 raise
             except XiaoheiheApiError as exc:
-                if exc.category == "rate_limited":
+                if exc.category == "rate_limited" or (
+                    reviewed and exc.category == "policy_changed"
+                ):
                     await self.repository.db.execute(
                         """
                         UPDATE outgoing_replies
@@ -405,11 +439,21 @@ class RuntimeServices:
                         (redact_text(str(exc))[:2000], outgoing_id),
                     )
                     if event_id is not None:
-                        await self.repository.schedule_retry(
-                            event_id,
-                            str(exc),
-                            max_retries=int(config["reply"]["max_retries"]),
-                        )
+                        if reviewed:
+                            # A human edit belongs exclusively to the review queue.
+                            await self.repository.mark_event(
+                                event_id,
+                                EventState.GENERATED,
+                                error=f"{exc}，等待重新审核",
+                                reply_text=text,
+                            )
+                        else:
+                            await self.repository.schedule_retry(
+                                event_id,
+                                str(exc),
+                                max_retries=int(config["reply"]["max_retries"]),
+                                retry_after=exc.retry_after or 0,
+                            )
                     raise
                 if exc.category in {"server", "http", "response_shape"}:
                     await self.repository.db.execute(
@@ -540,6 +584,8 @@ class RuntimeServices:
             text,
             str(metadata.get("candidate_reason", "AI 候选回复")),
             incoming_event_id=event_id,
+            account_uid=str(metadata.get("account_uid", "")),
+            simulation_only=bool(metadata.get("simulation_only", False)),
         )
         await self.repository.mark_event(
             event_id,
@@ -594,6 +640,7 @@ class RuntimeServices:
                 EventState.SEND_UNKNOWN.value,
                 EventState.SENT.value,
                 EventState.DRY_RUN.value,
+                EventState.DRAFT.value,
                 EventState.DEAD_LETTER.value,
             }:
                 await self.repository.mark_event(
@@ -617,19 +664,44 @@ class RuntimeServices:
     def feed_service(
         self, profile_id: str, client: XiaoheiheApiClient, synthetic_dispatch
     ) -> FeedService:
+        revision = self.config.revision
+        uid = str(getattr(getattr(client, "credentials", None), "uid", ""))
+
+        async def reviewed_delivery(route, text):
+            started = time.monotonic()
+            try:
+                return await self.deliver(
+                    event_id=route.incoming_event_id,
+                    route=route,
+                    content=text,
+                    dry_run=False,
+                    proactive=True,
+                    reviewed=True,
+                    account_uid=uid,
+                    expected_revision=revision,
+                )
+            finally:
+                if route.incoming_event_id:
+                    ms = round((time.monotonic() - started) * 1000)
+                    try:
+                        await self.database.execute(
+                            """UPDATE reply_runs
+                               SET send_ms=COALESCE(send_ms,0)+?,total_ms=total_ms+?
+                            WHERE id=(SELECT MAX(id) FROM reply_runs WHERE event_id=?)""",
+                            (ms, ms, route.incoming_event_id),
+                        )
+                    except Exception as exc:
+                        self.logging.emit(
+                            "WARNING", f"审核耗时记录失败: {exc}", profile_id=profile_id
+                        )
+
         return FeedService(
             profile_id,
             self.config.snapshot(),
             client,
             self.repository,
             synthetic_dispatch,
-            lambda route, text: self.deliver(
-                event_id=route.incoming_event_id,
-                route=route,
-                content=text,
-                dry_run=False,
-                proactive=True,
-            ),
+            reviewed_delivery,
             approval_lock=self._feed_approval_locks.setdefault(
                 profile_id,
                 asyncio.Lock(),
@@ -674,9 +746,7 @@ class RuntimeServices:
             )
             return None
         self_uid = client.credentials.uid if client.credentials else ""
-        normalized = sanitize_reply_text(
-            content, int(self.config.snapshot()["reply"]["max_reply_chars"])
-        )
+        normalized = content.strip()
         for comment in comments:
             if not _recent_comment_matches_route(comment, route):
                 continue
@@ -710,7 +780,9 @@ class RuntimeServices:
                 continue
             # API timestamps may be rounded to seconds. Older identical replies
             # must not be mistaken for the HTTP attempt currently being checked.
-            within_window = attempted_at - 5 <= comment_time <= time.time() + 120
+            within_window = (
+                attempted_at - 5 <= comment_time <= min(time.time() + 120, attempted_at + 600)
+            )
             if (
                 self_uid
                 and uid == self_uid
@@ -736,6 +808,74 @@ class RuntimeServices:
             profile_id=route.profile_id,
         )
         return None
+
+    async def active_client(self, profile_id: str, uid: str = "") -> XiaoheiheApiClient:
+        account = await self.repository.account_state(profile_id)
+        if (
+            account.get("status") in {"credential_invalid", "logged_out"}
+            or float(account.get("circuit_open_until") or 0) > 0
+        ):
+            raise ValueError("账号已暂停或凭证失效，请先检查登录状态")
+        client = await self.get_client(profile_id)
+        if not self.config.profile(profile_id).get("enabled", True):
+            raise ValueError("账号档案已禁用")
+        if not client.credentials or not client.credentials.uid or getattr(client, "closed", False):
+            raise ValueError("账号尚未登录")
+        if uid and uid != client.credentials.uid:
+            raise ValueError("登录账号已切换，请使用原账号处理")
+        return client
+
+    async def regenerate(self, event: dict) -> dict:
+        profile = event["profile_id"]
+        await self.active_client(profile, event["account_uid"])
+        if (
+            event["event_type"] == "proactive_feed"
+            and not self.config.snapshot()["proactive_feed"]["enabled"]
+        ):
+            raise ValueError("主动刷帖已关闭")
+        if not await self.repository.queue_draft(event["id"], profile, event["updated_at"]):
+            raise ValueError("事件已变更、正文已清理或存在待处理的发送记录，无法生成草稿")
+        return {"queued": True, "polling": f"xhh-poll-{profile}" in self.tasks.task_names()}
+
+    async def verify_unknown(self, event: dict) -> dict:
+        if event["status"] != "send_unknown":
+            raise ValueError("仅可核对发送状态未知的事件")
+        profile = event["profile_id"]
+        client = await self.active_client(profile, event["account_uid"])
+        attempt = await self.repository.latest_outgoing_for_event(event["id"])
+        if (
+            not attempt
+            or attempt["profile_id"] != profile
+            or not attempt["content"]
+            or attempt["status"] not in {"send_unknown", "sending", "sent"}
+        ):
+            raise ValueError("没有可供核对的发送记录")
+        route = RoutingTarget(
+            profile, attempt["post_id"], attempt["root_comment_id"], attempt["parent_comment_id"]
+        )
+        async with self._floor_lock(route):
+            cid = (
+                attempt["external_comment_id"]
+                if attempt["status"] == "sent"
+                else await self._check_uncertain_send(
+                    client,
+                    route,
+                    attempt["content"],
+                    attempt["id"],
+                    attempted_at=float(attempt["attempted_at"]),
+                )
+            )
+            if not cid:
+                return {"confirmed": False}
+            await self.repository.mark_event(
+                event["id"], EventState.SENT, reply_text=attempt["content"]
+            )
+            await self.database.execute(
+                """UPDATE feed_candidates SET status='sent',sent_comment_id=?
+                WHERE incoming_event_id=? AND status='send_unknown'""",
+                (cid, event["id"]),
+            )
+            return {"confirmed": True, "comment_id": cid}
 
     async def status(self) -> dict[str, Any]:
         await self.ensure_started()
@@ -787,6 +927,16 @@ class RuntimeServices:
                 {
                     **state,
                     **counters,
+                    "polling_state": (
+                        "login"
+                        if state.get("status") == "credential_invalid"
+                        or not self.credentials.exists(profile_id)
+                        else "paused"
+                        if float(state.get("circuit_open_until") or 0) > 0
+                        else "polling"
+                        if f"xhh-poll-{profile_id}" in self.tasks.task_names()
+                        else "stopped"
+                    ),
                     "dry_run": bool(profile.get("dry_run", True)),
                     "has_credentials": self.credentials.exists(profile_id),
                 }
@@ -1032,6 +1182,10 @@ class RuntimeServices:
         }
         await self.notify_profile_changed(profile_id)
 
+    def clear_temporary_circuit(self, profile_id: str) -> None:
+        self._alerts.pop(f"{profile_id}:403", None)
+        self.logging.emit("INFO", "暂停期结束，账号检查成功，恢复轮询", profile_id=profile_id)
+
     async def _on_config_changed(self, changed: set[str]) -> None:
         snapshot = self.config.snapshot()
         if "logging" in changed:
@@ -1048,8 +1202,12 @@ class RuntimeServices:
             "配置已保存并通知相关后台任务安全重载",
             details={"changed_sections": sorted(changed)},
         )
-        for adapter in tuple(self._adapters):
-            adapter.request_refresh()
+        restart = changed - {"logging", "retention", "providers"}
+        if restart:
+            for adapter in tuple(self._adapters):
+                profile = str(adapter.config.get("profile_id", "default"))
+                if restart != {"profiles"} or profile in self.config.changed_profiles:
+                    adapter.request_refresh()
 
     def report_vision_degraded(self, profile_id: str, image_count: int) -> None:
         key = "vision_unsupported"

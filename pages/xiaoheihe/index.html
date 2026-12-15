@@ -25,6 +25,7 @@
       <button data-tab="settings">设置</button>
       <button data-tab="sources">浏览来源</button>
       <button data-tab="events">事件记录</button>
+      <button data-tab="usage">消耗统计</button>
       <button data-tab="feed">主动审核</button>
       <button data-tab="logs">运行日志</button>
       <button data-tab="storage">存储管理</button>
@@ -33,6 +34,10 @@
     <main>
       <section id="overview" class="panel active">
         <div id="status-cards" class="card-grid"></div>
+        <div class="surface">
+          <h2>轮询与恢复</h2>
+          <div id="polling-list" class="polling-list"></div>
+        </div>
         <div class="surface">
           <h2>适配器实例</h2>
           <div id="adapter-list" class="table-wrap"></div>
@@ -139,8 +144,10 @@
       <section id="events" class="panel">
         <div class="surface">
           <div class="filters">
-            <select id="event-status">
-              <option value="">全部状态</option>
+            <select id="event-profile" aria-label="事件账号"><option value="">全部账号</option></select>
+            <select id="event-status" aria-label="事件状态">
+              <option value="">全部状态</option><option value="draft">模拟草稿</option>
+              <option value="claimed">处理中</option><option value="context_ready">上下文就绪</option>
               <option value="sent">已发送</option><option value="generated">已生成</option><option value="dry_run">模拟运行</option><option value="ignored">已忽略</option>
               <option value="retry_wait">等待重试</option><option value="send_unknown">发送状态未知</option>
               <option value="dead_letter">处理失败</option><option value="dispatched">已提交 AI</option>
@@ -152,12 +159,37 @@
             <input id="event-end" type="datetime-local" aria-label="结束时间" />
             <button id="search-events">查询</button>
           </div>
-          <div id="event-table" class="table-wrap"></div>
+          <div id="event-table" class="event-list"></div>
           <div class="button-row pagination">
             <button id="event-prev" class="secondary">上一页</button>
             <span id="event-page">第 1 页</span>
             <button id="event-next" class="secondary">下一页</button>
           </div>
+        </div>
+      </section>
+
+      <section id="usage" class="panel">
+        <div class="surface">
+          <h2>模型调用与回复耗时</h2>
+          <div class="filters">
+            <select id="usage-profile" aria-label="统计账号"><option value="">全部账号</option></select>
+            <select id="usage-days" aria-label="统计范围">
+              <option value="1">今天</option><option value="7" selected>近 7 天</option><option value="30">近 30 天</option>
+            </select>
+            <button id="query-usage">查询</button>
+          </div>
+          <div id="usage-cards" class="card-grid"></div>
+          <p id="usage-note"></p>
+        </div>
+        <div class="surface">
+          <h2>各阶段平均耗时</h2>
+          <div id="usage-stages" class="usage-stages"></div>
+          <p>每个阶段只统计有计时记录的尝试。主模型耗时可能包含工具调用和模型回退，发评耗时不含人工审核等待。</p>
+        </div>
+        <div class="surface">
+          <h2>每日明细</h2>
+          <div id="usage-table" class="table-wrap"></div>
+          <p>按北京时间归集已记录的处理尝试，包含模拟和重试。主模型按可见的完整响应计数，辅助模型按发起次数计数。仅累加模型上报的 Token，输入已含缓存部分，缺失用「—」表示。实际费用以服务商账单为准。</p>
         </div>
       </section>
 

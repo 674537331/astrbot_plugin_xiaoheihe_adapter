@@ -274,3 +274,26 @@ td.wrap { min-width: 240px; white-space: pre-wrap; overflow-wrap: anywhere; }
   .section-heading { align-items: start; flex-direction: column; }
   .confirm-actions button { flex: 1; }
 }
+
+.confirm-card { max-height: 88vh; overflow-y: auto; overflow-wrap: anywhere; }
+.polling-list, .event-list { display: grid; gap: .65rem; }
+.polling-list span, .event-item summary span { font-size: .85rem; color: var(--muted); }
+.event-item { border: 1px solid var(--line); border-radius: 12px; background: var(--surface); min-width: 0; }
+.event-item summary { border-radius: 12px; padding: .85rem; cursor: pointer; background: var(--surface-2); }
+.event-item summary strong { color: var(--accent-strong); margin-right: .65rem; }
+.event-excerpt { margin-top: .35rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.event-item[open] .event-excerpt { display: none; }
+.event-item p { white-space: pre-wrap; overflow-wrap: anywhere; margin: .75rem 1rem; }
+.event-item > button { margin: .25rem 1rem 1rem; }
+.timing { display: grid; gap: .4rem; margin: .75rem 1rem; grid-template-columns: repeat(auto-fit, minmax(108px, 1fr)); }
+.timing span { padding: .55rem; font-size: .85rem; background: var(--surface-2); border-radius: .55rem; }
+#usage-note { margin-bottom: 0; }
+#usage th, #usage td { white-space: nowrap; }
+@media (max-width: 540px) {
+  .event-item summary span { display: block; margin-top: .35rem; overflow-wrap: anywhere; }
+  .event-list { grid-template-columns: minmax(0, 1fr); }
+}
+.usage-stages { display: grid; gap: .7rem; }
+.usage-stages > div { display: grid; grid-template-columns: 3.4rem 1fr minmax(8.6rem, auto); align-items: center; gap: .7rem; font-size: .85rem; }
+.usage-stages progress { width: 100%; min-width: 0; height: .75rem; accent-color: var(--accent); }
+.usage-stages span:last-child { font-variant-numeric: tabular-nums; text-align: right; }

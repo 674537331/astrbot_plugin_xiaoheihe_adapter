@@ -3107,3 +3107,76 @@ async def test_v133_long_post_short_floor_does_not_force_context_llm(
     assert compressor.calls == 0
     assert event.extras.get(module.EARLY_THREAD_COMPRESSION_ATTEMPTED_EXTRA) is None
     await plugin.terminate()
+
+
+async def test_same_post_image_shares_one_provider_request_and_links_both_events(
+    isolated_smoke_import, monkeypatch, tmp_path
+):
+    import time
+    from types import SimpleNamespace
+
+    from tests.test_notification_service import notice
+
+    root = Path.cwd()
+    spec = importlib.util.spec_from_file_location(
+        "xhh_plugin_smoke", root / "main.py", submodule_search_locations=[str(root)]
+    )
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module.StarTools, "get_data_dir", lambda name: tmp_path)
+    plugin = module.XiaoheiheAdapterPlugin(
+        SimpleNamespace(register_web_api=lambda *args: None), AstrBotConfig()
+    )
+    await plugin.runtime.ensure_started()
+    calls = []
+    events = []
+
+    async def text_chat(**kwargs):
+        calls.append(kwargs["image_urls"])
+        await asyncio.sleep(0.03)
+        return SimpleNamespace(
+            completion_text="蓝色背景上有一只小狗。", usage={"input": 64, "output": 9}
+        )
+
+    provider = SimpleNamespace(text_chat=text_chat)
+
+    async def run(index, profile="default", author="100"):
+        n = notice(str(index), time.time())
+        n.profile_id = profile
+        eid = await plugin.runtime.repository.claim_event(n)
+        raw = {"route": {"post_id": "post"}, "incoming_event_id": eid, "sender_uid": "user"}
+        event = SimpleNamespace(
+            message_obj=SimpleNamespace(raw_message=raw),
+            get_extra=lambda key, default=None: default,
+            reply_metrics=module.ReplyMetrics(),
+        )
+        events.append(event)
+        return await plugin._try_caption_thread_image_group(
+            provider,
+            event=event,
+            provider_label="vision",
+            attribution=module.ImageAttribution("original_post", author, "作者", "post_author"),
+            urls=["https://images.example.test/post.jpg"],
+            max_chars=512,
+            priority="normal",
+            profile_id=profile,
+            deadline=asyncio.get_running_loop().time() + 2,
+            attempt_timeout_seconds=2,
+        )
+
+    try:
+        a, b = await asyncio.gather(run(1), run(2))
+        assert len(calls) == 1
+        assert a.visual_context_id and a.visual_context_id == b.visual_context_id
+        links = await plugin.runtime.database.fetchall("SELECT * FROM visual_context_event_links")
+        assert len(links) == 2
+        assert sum(e.reply_metrics.input_tokens for e in events) == 64
+        assert sum(e.reply_metrics.image_hits for e in events) == 1
+        await run(3)
+        assert len(calls) == 1
+        await asyncio.gather(run(4, profile="backup"), run(5, author="200"))
+        assert len(calls) == 3
+    finally:
+        await plugin.terminate()

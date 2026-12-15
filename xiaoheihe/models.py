@@ -39,6 +39,7 @@ class EventState(StrEnum):
     DISPATCHED = "dispatched"
     GENERATED = "generated"
     SENT = "sent"
+    DRAFT = "draft"
     DRY_RUN = "dry_run"
     IGNORED = "ignored"
     RETRY_WAIT = "retry_wait"
@@ -153,6 +154,11 @@ class Notification:
     explicit_wake: bool = True
     image_urls: list[str] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
+    delivery_mode: str = ""
+    account_uid: str = ""
+    queued_at: float = 0.0
+    read_ms: int | None = None
+    queue_ms: int | None = None
 
     @property
     def route(self) -> RoutingTarget:
