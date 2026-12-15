@@ -37,6 +37,8 @@ class PermissionService:
             return PermissionDecision(False, "机器人自身消息")
         if sender_uid_verified and sender_uid in self.user_blacklist:
             return PermissionDecision(False, "用户 UID 黑名单")
+        if not author_uid and self.author_blacklist:
+            return PermissionDecision(False, "帖子作者 UID 缺失，无法核对作者黑名单")
         if author_uid and author_uid in self.author_blacklist:
             return PermissionDecision(False, "帖子作者 UID 黑名单")
         content_folded = notification.content.casefold()

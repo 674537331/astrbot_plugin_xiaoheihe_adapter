@@ -3,6 +3,7 @@ const state = {
   config: null,
   configSchema: null,
   status: null,
+  savedProfiles: [],
   loginTimer: null,
   loginRefreshTimer: null,
   sseId: null,
@@ -32,6 +33,7 @@ const eventStatusLabels = {
   dispatched: "已提交 AI",
   generated: "已生成",
   sent: "已发送",
+  draft: "模拟草稿",
   dry_run: "模拟运行",
   ignored: "已忽略",
   retry_wait: "等待重试",
@@ -167,6 +169,19 @@ async function loadConfig() {
     bridge.apiGet("config"),
     bridge.apiGet("config/schema"),
   ]);
+  state.savedProfiles = structuredClone(config.profiles || []);
+  for (const id of ["event-profile", "usage-profile"]) {
+    const select = $(id);
+    const previous = select.value;
+    select.replaceChildren();
+    for (const item of [{ profile_id: "", display_name: "全部账号" }, ...state.savedProfiles]) {
+      const option = document.createElement("option");
+      option.value = item.profile_id;
+      option.textContent = item.profile_id ? `${item.display_name || item.profile_id} · ${item.profile_id}` : item.display_name;
+      if (item.profile_id === previous) option.selected = true;
+      select.append(option);
+    }
+  }
   state.config = config;
   state.configSchema = schema;
   renderConfigForm();
@@ -430,7 +445,7 @@ async function loadStatus() {
     metric("回复通知 原始/接收", notificationMetric(first, "reply")),
     metric("待处理队列", state.status.queue_length || 0),
     metric("今日回复", first.reply_count || 0),
-    metric("今日主动 AI 请求", first.proactive_count || 0),
+    metric("主动 AI 请求（08:00 重置）", first.proactive_count || 0),
     metric("模拟运行", first.dry_run ? "开启" : "关闭"),
     metric("数据库", bytes(state.status.database_size)),
     metric("历史日志文件", bytes(state.status.log_size)),
@@ -441,11 +456,41 @@ async function loadStatus() {
       Number(first.circuit_open_until || 0) > Date.now() / 1000 ? "已打开" : "正常",
     ),
   );
+  const labels = { login: "待登录", polling: "正在轮询", stopped: "轮询未启动", paused: "临时暂停" };
+  const runtimeStates = new Map();
+  const pollingList = $("polling-list");
+  pollingList.replaceChildren();
+  for (const item of profiles) {
+    const paused = item.polling_state === "paused";
+    const remaining = Math.ceil(Number(item.circuit_open_until || 0) - Date.now() / 1000);
+    const status = paused ? (remaining > 0 ? `暂停至 ${formatTime(item.circuit_open_until)}` : "等待只读检查") : labels[item.polling_state] || "未知";
+    runtimeStates.set(item.profile_id, status);
+    const row = document.createElement("div");
+    row.className = "section-heading";
+    const title = document.createElement("strong");
+    title.textContent = `${item.profile_id} · ${status}`;
+    const info = document.createElement("span");
+    info.textContent = `上次成功轮询 ${formatTime(item.last_poll_at)}`;
+    row.append(title, info);
+    if (item.polling_state === "stopped" || (paused && remaining <= 0)) {
+      const resume = document.createElement("button");
+      resume.className = "secondary compact";
+      resume.textContent = "检查并恢复";
+      resume.addEventListener("click", () => busy(resume, async () => {
+        const check = await bridge.apiPost("auth/check", { profile_id: item.profile_id });
+        toast(check.state === "success" ? "账号检查成功，已请求恢复。刷新查看轮询状态" : "请检查登录状态");
+        await loadStatus();
+      }));
+      row.append(resume);
+    }
+    pollingList.append(row);
+  }
+  if (!profiles.length) pollingList.textContent = "暂无启用的账号。";
   const adapters = state.status.adapters || [];
   const adapterHost = $("adapter-list");
   adapterHost.replaceChildren(table(
     ["实例 ID", "profile_id", "运行状态"],
-    adapters.map((item) => [item.id, item.profile_id, item.running ? "运行中" : "停止"]),
+    adapters.map((item) => [item.id, item.profile_id, item.running ? runtimeStates.get(item.profile_id) || "待命" : "停止"]),
   ));
   renderProviderCooldowns();
   const alerts = $("alerts");
@@ -566,6 +611,7 @@ async function loadEvents() {
   const start = $("event-start").value;
   const end = $("event-end").value;
   const result = await bridge.apiGet("events", {
+    profile_id: $("event-profile").value || "",
     status: $("event-status").value,
     uid: $("event-uid").value.trim(),
     post_id: $("event-post").value.trim(),
@@ -579,16 +625,125 @@ async function loadEvents() {
   $("event-page").textContent = `第 ${result.page} / ${state.eventPages} 页，共 ${result.total} 条`;
   $("event-prev").disabled = result.page <= 1;
   $("event-next").disabled = result.page >= state.eventPages;
-  $("event-table").replaceChildren(table(
-    ["时间", "类型", "状态", "UID", "帖子 / 楼层", "内容 / 结果"],
-    result.items.map((item) => [
-      formatTime(item.event_time || item.discovered_at),
-      eventTypeText(item.event_type),
-      eventStatusText(item.status),
-      item.sender_uid,
-      `${item.post_id} / ${item.root_comment_id || "帖子"}`,
-      `${item.content || ""}\n${item.reply_text ? `→ ${item.reply_text}` : ""}\n${item.error || ""}`.trim(),
-    ]),
+  const host = $("event-table");
+  host.replaceChildren(...result.items.map(renderEvent));
+  if (!result.items.length) host.textContent = "没有符合条件的事件。";
+}
+
+const timingStages = [["queue", "排队"], ["read", "读帖"], ["compress", "压缩"], ["image", "识图"], ["model", "主模型"], ["send", "发评"]];
+
+function duration(value) {
+  if (value == null) return "—";
+  return value < 1000 ? `${value} ms` : `${(value / 1000).toFixed(2)} 秒`;
+}
+
+function renderEvent(item) {
+  const row = document.createElement("details");
+  row.className = "event-item";
+  const header = document.createElement("summary");
+  const status = document.createElement("strong");
+  status.textContent = eventStatusText(item.status);
+  const run = item.metrics;
+  const info = document.createElement("span");
+  info.textContent = [formatTime(item.event_time || item.discovered_at), item.profile_id,
+    eventTypeText(item.event_type), item.failure_category, duration(run?.total_ms ?? item.generated_ms)].filter(Boolean).join(" · ");
+  const excerpt = document.createElement("div");
+  excerpt.className = "event-excerpt";
+  excerpt.textContent = item.content || item.error || item.reply_text || "正文已清理";
+  header.append(status, info, excerpt);
+  row.append(header);
+  const line = (label, value) => {
+    if (!value) return;
+    const node = document.createElement("p");
+    const name = document.createElement("b");
+    name.textContent = label + "  ";
+    node.append(name, String(value));
+    row.append(node);
+  };
+  line("目标", `帖子 ${item.post_id} · 楼层 ${item.root_comment_id || "主帖"} · 用户 ${item.sender_uid || "未知"} · 事件 #${item.id}`);
+  line("原文", item.content);
+  line("回复", item.reply_text);
+  line("处理原因", item.error);
+  if (item.retry_reason !== item.error) line("上次重试原因", item.retry_reason);
+  if (item.retry_count || item.status === "retry_wait") {
+    const next = item.status === "retry_wait" ? ` · 最早于 ${formatTime(item.next_retry_at)} 再处理` : "";
+    line("重试", `${item.retry_count} 次${next}`);
+  }
+  if (run) {
+    const stages = document.createElement("div");
+    stages.className = "timing";
+    for (const [key, label] of timingStages) {
+      const stage = document.createElement("span");
+      stage.textContent = `${label} ${duration(run[key + "_ms"])}`;
+      stages.append(stage);
+    }
+    row.append(stages);
+    line("本次调用", `主模型 ${run.main_calls} · 识图 ${run.image_calls} · 图片复用 ${run.image_hits} · 压缩 ${run.compress_calls}`);
+    line("Token", run.usage_reports ? `输入 ${run.input_tokens}（含缓存 ${run.cached_tokens}） · 输出 ${run.output_tokens} · ${run.usage_reports} 次上报` : "未上报");
+  } else if (item.generated_ms != null) {
+    line("生成耗时", duration(item.generated_ms));
+  }
+  const verify = item.status === "send_unknown";
+  if (verify || (["draft", "dry_run", "dead_letter"].includes(item.status) && item.content != null)) {
+    const action = document.createElement("button");
+    action.className = "secondary compact";
+    action.textContent = verify ? "核对评论" : "重新生成草稿";
+    action.addEventListener("click", () => busy(action, async () => {
+      const prompt = verify ? "只读取目标楼层的近期评论。未匹配时保留未知状态，不会补发。" : "将重新调用模型并消耗额度。新结果仅保存为草稿，绝不会发评。";
+      if (!await confirmAction(`${item.profile_id} · 帖子 ${item.post_id}\n${prompt}`, { confirmText: action.textContent })) return;
+      const result = await bridge.apiPost(`events/${item.id}/${verify ? "verify" : "regenerate"}`, {
+        profile_id: item.profile_id, updated_at: item.updated_at, confirm: true,
+      });
+      toast(verify ? (result.confirmed ? "已核对到评论" : "暂未匹配，保留未知状态") :
+        (result.polling ? "已排队，下一轮生成草稿" : "已排队，等待账号恢复轮询"));
+      await loadEvents();
+    }));
+    row.append(action);
+  }
+  return row;
+}
+
+async function loadUsage() {
+  const result = await bridge.apiGet("usage", {
+    days: $("usage-days").value || "7", profile_id: $("usage-profile").value || "",
+  });
+  const rows = result.items || [];
+  const sum = key => rows.reduce((total, row) => total + row[key], 0);
+  const rate = (hits, calls) => hits + calls ? `${(100 * hits / (hits + calls)).toFixed(1)}%` : "—";
+  const reports = sum("usage_reports");
+  const calls = sum("main_calls") + sum("image_calls") + sum("compress_calls");
+  $("usage-cards").replaceChildren(
+    metric("处理次数", sum("runs")), metric("平均耗时", sum("runs") ? duration(Math.round(sum("total_ms") / sum("runs"))) : "—"),
+    metric("主模型", sum("main_calls")), metric("识图", sum("image_calls")),
+    metric("图片复用率", rate(sum("image_hits"), sum("image_calls"))), metric("上下文压缩", sum("compress_calls")),
+    metric("输入 Token", reports ? sum("input_tokens") : "—"), metric("输出 Token", reports ? sum("output_tokens") : "—"),
+  );
+  $("usage-note").textContent = rows.length
+    ? `共 ${calls} 次可见调用，其中 ${reports} 次上报用量。图片复用 ${sum("image_hits")} 次，包含缓存命中和并发共享。`
+    : "该时间段没有处理记录。升级前的历史数据不回算。";
+  const averages = timingStages.map(([key, label]) => {
+    const count = sum(key + "_samples");
+    return { label, count, ms: count ? Math.round(sum(key + "_ms") / count) : null };
+  });
+  const maximum = Math.max(1, ...averages.map(item => item.ms || 0));
+  $("usage-stages").replaceChildren(...averages.map(({ label, count, ms }) => {
+    const row = document.createElement("div");
+    const title = document.createElement("span");
+    title.textContent = label;
+    const bar = document.createElement("progress");
+    bar.max = maximum;
+    bar.value = ms || 0;
+    bar.setAttribute("aria-label", label + "平均耗时");
+    const value = document.createElement("span");
+    value.textContent = count ? duration(ms) + " · " + count + " 次" : "—";
+    row.append(title, bar, value);
+    return row;
+  }));
+  $("usage-table").replaceChildren(table(
+    ["日期", "次数", "平均耗时", "主模型", "识图", "复用", "压缩", "输入", "其中缓存", "输出"],
+    rows.map(row => [row.day, row.runs, duration(Math.round(row.total_ms / row.runs)),
+      row.main_calls, row.image_calls, row.image_hits, row.compress_calls,
+      ...["input_tokens", "cached_tokens", "output_tokens"].map(key => row.usage_reports ? row[key] : "—")]),
   ));
 }
 
@@ -613,7 +768,8 @@ async function loadCandidates() {
     title.textContent = candidate.post_title || `帖子 ${candidate.post_id}`;
     const meta = document.createElement("p");
     const statusText = candidate.status === "send_unknown" ? "发送状态未知，请人工核对" : "待审核";
-    meta.textContent = `作者 UID ${candidate.post_author_uid || "未知"} · ${statusText} · ${candidate.reason || "AI 候选"}`;
+    const cooldown = candidate.retry_after > Date.now() / 1000 ? `限流至 ${formatTime(candidate.retry_after)} · ` : "";
+    meta.textContent = `${candidate.profile_id} · 帖子 ${candidate.post_id} · ${cooldown}作者 UID ${candidate.post_author_uid || "未知"} · ${statusText} · ${candidate.reason || "AI 候选"}`;
     const editor = document.createElement("textarea");
     editor.value = candidate.edited_text || candidate.generated_text;
     editor.readOnly = candidate.status === "send_unknown";
@@ -643,18 +799,22 @@ async function loadCandidates() {
     approve.type = "button";
     approve.textContent = "批准";
     approve.addEventListener("click", () => busy(approve, async () => {
-      const simulated = Boolean(state.config?.proactive_feed?.dry_run);
+      const source = editor.value;
+      if (!source.trim()) throw new Error("审核正文不能为空");
+      const path = `feed/candidates/${candidate.id}`;
+      const preview = await bridge.apiPost(`${path}/preview`, { edited_text: source });
+      if (!["simulate", "publish"].includes(preview.intent) || !preview.revision || !preview.text) throw new Error("审核预览失效，请刷新");
+      const simulated = preview.intent === "simulate";
+      const mode = simulated ? "模拟运行，仅保存批准结果" : "真实发布，将公开发表评论";
+      const changed = source === preview.text ? "" : "\n正文已清理或截短，请核对下方最终内容。";
       const confirmed = await confirmAction(
-        simulated
-          ? "当前为主动浏览模拟运行。确认保存这条批准结果？"
-          : "确认将当前编辑后的文本发送到目标帖子？",
-        { confirmText: "批准" },
+        `${mode}\n账号 ${preview.profile_id} · UID ${preview.uid}\n目标帖子 ${preview.post_id}${changed}\n\n${preview.text}`,
+        { confirmText: simulated ? "仅保存" : "确认发布", danger: !simulated },
       );
       if (!confirmed) return;
-      const result = await bridge.apiPost(
-        `feed/candidates/${candidate.id}/approve`,
-        { edited_text: editor.value },
-      );
+      if (editor.value !== source) throw new Error("编辑内容已更改，请重新确认");
+      const result = await bridge.apiPost(`${path}/approve`,
+        { edited_text: source, intent: preview.intent, revision: preview.revision });
       toast(result.result === "dry_run" ? "模拟运行候选已批准" : "候选已发送", "success");
       await loadCandidates();
     }));
@@ -769,6 +929,7 @@ async function loadTab(tabName) {
   if (tabName === "login") return loadLogin();
   if (tabName === "settings") return undefined;
   if (tabName === "events") return loadEvents();
+  if (tabName === "usage") return loadUsage();
   if (tabName === "feed") return loadCandidates();
   if (tabName === "storage") return loadStorage();
   if (tabName === "logs") {
@@ -840,6 +1001,7 @@ $("restore-defaults").addEventListener("click", () => busy($("restore-defaults")
   renderConfigForm();
   $("config-result").textContent = "默认值已载入表单；点击“校验并保存”后生效。";
 }));
+$("query-usage").addEventListener("click", () => busy($("query-usage"), loadUsage));
 $("search-events").addEventListener("click", () => busy($("search-events"), async () => {
   state.eventPage = 1;
   await loadEvents();

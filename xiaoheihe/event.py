@@ -9,6 +9,7 @@ from astrbot.api.event import AstrMessageEvent, MessageChain
 from astrbot.api.message_components import Plain
 from astrbot.api.platform import AstrBotMessage, PlatformMetadata
 
+from .metrics import ReplyMetrics, elapsed
 from .models import RoutingTarget
 from .runtime import RuntimeServices
 
@@ -62,6 +63,9 @@ class XiaoheiheMessageEvent(AstrMessageEvent):
         self.capture_candidate = capture_candidate
         self.candidate_metadata = candidate_metadata or {}
         self.reply_timeout_seconds = max(5, int(reply_timeout_seconds))
+        self.reply_metrics = ReplyMetrics()
+        self.draft_only = False
+        self.account_uid = ""
         self._send_lock = asyncio.Lock()
         self._completion = asyncio.Event()
         self._final_send_done = False
@@ -173,14 +177,21 @@ class XiaoheiheMessageEvent(AstrMessageEvent):
                         generated_ms=generated_ms,
                     )
                 else:
-                    await self.runtime.deliver(
-                        event_id=self.event_id,
-                        route=self.route,
-                        content=text,
-                        dry_run=self.dry_run,
-                        generated_ms=generated_ms,
-                        proactive=self.proactive,
-                    )
+                    send_started = time.monotonic()
+                    try:
+                        await self.runtime.deliver(
+                            event_id=self.event_id,
+                            route=self.route,
+                            content=text,
+                            dry_run=self.dry_run,
+                            generated_ms=generated_ms,
+                            proactive=self.proactive,
+                            draft_only=self.draft_only,
+                            account_uid=self.account_uid,
+                        )
+                    finally:
+                        if not self.dry_run:
+                            self.reply_metrics.send_ms = elapsed(send_started)
                 await super().send(final_message)
             except asyncio.CancelledError as exc:
                 await self.runtime.fail_reply(
@@ -200,7 +211,7 @@ class XiaoheiheMessageEvent(AstrMessageEvent):
                 raise
             finally:
                 self._final_send_done = True
-                self._completion.set()
+                await self._finish()
 
     async def send_streaming(
         self,
@@ -232,6 +243,19 @@ class XiaoheiheMessageEvent(AstrMessageEvent):
                 reply_timeout_seconds=self.reply_timeout_seconds,
             )
             self._final_send_done = True
+            await self._finish()
+
+    async def _finish(self) -> None:
+        try:
+            if self.event_id and getattr(self.runtime, "started", False):
+                await self.reply_metrics.record(
+                    self.runtime.database, self.event_id, self.route.profile_id
+                )
+        except Exception as exc:
+            self.runtime.logging.emit(
+                "WARNING", f"本次耗时统计未写入: {exc}", profile_id=self.route.profile_id
+            )
+        finally:
             self._completion.set()
 
     def _should_wait_for_agent(self) -> bool:

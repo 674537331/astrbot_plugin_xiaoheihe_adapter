@@ -207,6 +207,7 @@
     "items": {
       "dry_run_mark_processed": {
         "description": "模拟运行后标记完成",
+        "hint": "关闭时仅保留草稿，可在事件记录中手动重新生成。两种模式均不会定时重复生成或自动发布。",
         "type": "bool",
         "default": true
       },

@@ -326,6 +326,61 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
             ADD COLUMN owner_role TEXT NOT NULL DEFAULT 'unknown';
         """,
     ),
+    (
+        11,
+        """
+        ALTER TABLE incoming_events ADD COLUMN retry_reason TEXT NOT NULL DEFAULT '';
+        ALTER TABLE feed_candidates ADD COLUMN simulation_only INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE incoming_events ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT '';
+        ALTER TABLE incoming_events ADD COLUMN account_uid TEXT NOT NULL DEFAULT '';
+        ALTER TABLE feed_candidates ADD COLUMN retry_after REAL NOT NULL DEFAULT 0;
+        ALTER TABLE feed_candidates ADD COLUMN account_uid TEXT NOT NULL DEFAULT '';
+        ALTER TABLE notification_backfills ADD COLUMN remaining INTEGER;
+        ALTER TABLE notification_backfills ADD COLUMN anchor_id TEXT NOT NULL DEFAULT '';
+        CREATE TABLE reply_runs (
+            id INTEGER PRIMARY KEY,
+            event_id INTEGER NOT NULL REFERENCES incoming_events(id) ON DELETE CASCADE,
+            profile_id TEXT NOT NULL,
+            started_at REAL NOT NULL,
+            queue_ms INTEGER, read_ms INTEGER, compress_ms INTEGER,
+            image_ms INTEGER, model_ms INTEGER, send_ms INTEGER, total_ms INTEGER,
+            main_calls INTEGER NOT NULL, image_calls INTEGER NOT NULL,
+            compress_calls INTEGER NOT NULL, image_hits INTEGER NOT NULL,
+            usage_reports INTEGER NOT NULL, input_tokens INTEGER NOT NULL,
+            output_tokens INTEGER NOT NULL, cached_tokens INTEGER NOT NULL
+        );
+        CREATE TRIGGER finish_review AFTER UPDATE OF status ON feed_candidates
+        WHEN NEW.status IN ('rejected','expired','approved')
+        BEGIN
+            UPDATE incoming_events SET
+                status=CASE WHEN NEW.status='approved' THEN 'dry_run' ELSE 'ignored' END,
+                reply_text=CASE WHEN NEW.status='approved'
+                    THEN COALESCE(NEW.edited_text, reply_text)
+                    ELSE reply_text END,
+                reply_hash=CASE WHEN NEW.status='approved' THEN '' ELSE reply_hash END,
+                error='', completed_at=NEW.reviewed_at, updated_at=NEW.reviewed_at,
+                next_retry_at=NULL
+            WHERE id=NEW.incoming_event_id AND status='generated';
+        END;
+        CREATE INDEX idx_runs_time ON reply_runs(started_at,profile_id);
+        CREATE INDEX idx_runs_event ON reply_runs(event_id,id);
+        UPDATE incoming_events SET status='ignored', completed_at=updated_at
+        WHERE status='generated' AND event_type='proactive_feed' AND EXISTS (
+            SELECT 1 FROM feed_candidates f WHERE f.incoming_event_id=incoming_events.id
+            AND f.status IN ('rejected','expired')
+        );
+        UPDATE incoming_events SET status='dry_run', completed_at=updated_at
+        WHERE status='generated' AND EXISTS (
+            SELECT 1 FROM feed_candidates f WHERE f.incoming_event_id=incoming_events.id
+            AND f.status='approved'
+        );
+        UPDATE incoming_events SET status='dry_run', completed_at=updated_at, next_retry_at=NULL
+        WHERE status='retry_wait' AND EXISTS (
+            SELECT 1 FROM outgoing_replies o WHERE o.incoming_event_id=incoming_events.id
+            AND o.status='dry_run'
+        );
+        """,
+    ),
 )
 
 MIGRATION_MARKERS = {
@@ -339,6 +394,7 @@ MIGRATION_MARKERS = {
     8: "INSERT INTO schema_migrations(version) VALUES (8);",
     9: "INSERT INTO schema_migrations(version) VALUES (9);",
     10: "INSERT INTO schema_migrations(version) VALUES (10);",
+    11: "INSERT INTO schema_migrations(version) VALUES (11);",
 }
 
 
@@ -450,8 +506,9 @@ class Database:
     async def transaction(self) -> AsyncIterator[aiosqlite.Connection]:
         async with self._write_lock:
             connection = self.connection
-            await connection.execute("BEGIN IMMEDIATE")
             try:
+                # SQLite may have started the transaction when the await is cancelled.
+                await connection.execute("BEGIN IMMEDIATE")
                 yield connection
                 await connection.commit()
             except BaseException:

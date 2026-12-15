@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hmac
 import json
+import secrets
 import time
 from collections.abc import Callable
 from copy import deepcopy
@@ -10,9 +12,17 @@ from typing import Any
 from astrbot.api.web import error_response, json_response, request, stream_response
 
 from . import __version__
+from .api_client import XiaoheiheApiError
 from .config_service import DEFAULT_CONFIG, ConfigValidationError
+from .metrics import usage_by_day
 from .runtime import PLUGIN_NAME, RuntimeServices
-from .security import SecurityError, redact_data, redact_text, validate_profile_id
+from .security import (
+    SecurityError,
+    redact_data,
+    redact_text,
+    sanitize_reply_text,
+    validate_profile_id,
+)
 from .topic_service import (
     fetch_topic_catalog,
     fetch_topic_feed,
@@ -27,6 +37,7 @@ class WebApiController:
         runtime: RuntimeServices,
         provider_supplier: Callable[[], list[dict[str, str]]] | None = None,
     ) -> None:
+        self._preview_key = secrets.token_bytes(32)
         self.runtime = runtime
         self.provider_supplier = provider_supplier or (lambda: [])
 
@@ -48,6 +59,15 @@ class WebApiController:
             ("config/save", self.config_save, ["POST"], "保存插件配置"),
             ("config/defaults", self.config_defaults, ["GET"], "读取默认配置"),
             ("events", self.events, ["GET"], "查询事件记录"),
+            ("usage", self.usage, ["GET"], "按天查询模型消耗"),
+            ("events/<event_id>/regenerate", self.regenerate, ["POST"], "仅生成新草稿"),
+            ("events/<event_id>/verify", self.verify, ["POST"], "只读核对评论"),
+            (
+                "feed/candidates/<candidate_id>/preview",
+                self.feed_preview,
+                ["POST"],
+                "预览审核正文及生效策略",
+            ),
             ("feed/candidates", self.feed_candidates, ["GET"], "查询审核候选"),
             (
                 "feed/topics/probe",
@@ -238,6 +258,7 @@ class WebApiController:
             return response
         try:
             result = await self.runtime.repository.list_events(
+                profile_id=str(request.query.get("profile_id", "")),
                 status=str(request.query.get("status", "")),
                 uid=str(request.query.get("uid", "")),
                 post_id=str(request.query.get("post_id", "")),
@@ -250,6 +271,46 @@ class WebApiController:
             return json_response(result)
         except (TypeError, ValueError) as exc:
             return error_response(str(exc), status_code=400)
+
+    async def usage(self):
+        if response := self._unauthorized():
+            return response
+        try:
+            days = int(request.query.get("days", 7))
+            profile = str(request.query.get("profile_id", ""))
+            return json_response(await usage_by_day(self.runtime.database, days, profile))
+        except (ValueError, TypeError) as exc:
+            return error_response(str(exc), status_code=400)
+
+    async def regenerate(self, event_id: str):
+        return await self._event_action(event_id, regenerate=True)
+
+    async def verify(self, event_id: str):
+        return await self._event_action(event_id, regenerate=False)
+
+    async def _event_action(self, event_id: str, *, regenerate: bool):
+        if response := self._unauthorized():
+            return response
+        payload = await request.json(default={})
+        if not isinstance(payload, dict) or payload.get("confirm") is not True:
+            return error_response("请明确确认事件操作", status_code=400)
+        try:
+            row = await self.runtime.database.fetchone(
+                "SELECT * FROM incoming_events WHERE id=?", (_positive_int(event_id, "event_id"),)
+            )
+            if not row:
+                return error_response("事件不存在", status_code=404)
+            if (
+                payload.get("profile_id") != row["profile_id"]
+                or payload.get("updated_at") != row["updated_at"]
+            ):
+                return error_response("事件状态已改变，请刷新后重试", status_code=409)
+            action = self.runtime.regenerate if regenerate else self.runtime.verify_unknown
+            return json_response(await action(dict(row)))
+        except (ValueError, TypeError, SecurityError) as exc:
+            return error_response(str(exc), status_code=400)
+        except Exception as exc:
+            return error_response(f"事件操作失败: {_safe_error(exc)}", status_code=502)
 
     async def feed_candidates(self):
         if response := self._unauthorized():
@@ -333,27 +394,78 @@ class WebApiController:
         except Exception as exc:
             return error_response(f"真实分区只读探测失败: {_safe_error(exc)}", status_code=502)
 
+    async def feed_preview(self, candidate_id: str):
+        return await self._review(candidate_id, commit=False)
+
     async def feed_approve(self, candidate_id: str):
+        return await self._review(candidate_id, commit=True)
+
+    async def _review(self, candidate_id: str, *, commit: bool):
         if response := self._unauthorized():
             return response
         payload = await request.json(default={})
-        if not isinstance(payload, dict):
-            return error_response("审核请求体必须是对象", status_code=400)
+        if not isinstance(payload, dict) or not isinstance(payload.get("edited_text"), str):
+            return error_response("请填写审核正文", status_code=400)
         try:
             numeric_id = _positive_int(candidate_id, "candidate_id")
             candidate = await self.runtime.repository.feed_candidate(numeric_id)
             if not candidate:
                 return error_response("候选不存在", status_code=404)
-            profile_id = validate_profile_id(str(candidate["profile_id"]))
-            client = await self.runtime.get_client(profile_id)
+            if candidate["status"] != "pending":
+                return error_response("候选已经处理，请刷新", status_code=409)
+            if candidate["retry_after"] > time.time():
+                raise ValueError("仍在限流等待期，请稍后重新确认")
+            profile_id = validate_profile_id(candidate["profile_id"])
+            client = await self.runtime.active_client(profile_id, candidate["account_uid"])
+            config = self.runtime.config.snapshot()
+            feed_config = config["proactive_feed"]
+            if not feed_config["enabled"]:
+                raise ValueError("主动刷帖已关闭，不能批准候选")
+            if not payload["edited_text"].strip():
+                raise ValueError("审核正文不能为空")
+            text = sanitize_reply_text(
+                payload["edited_text"], int(config["reply"]["max_reply_chars"])
+            ).rstrip()
+            preview = {
+                "intent": "simulate"
+                if feed_config["dry_run"] or candidate["simulation_only"]
+                else "publish",
+                "profile_id": profile_id,
+                "post_id": candidate["post_id"],
+                "uid": client.credentials.uid,
+                "text": text,
+            }
+            material = json.dumps(
+                [numeric_id, candidate["reviewed_at"], self.runtime.config.revision, preview],
+                sort_keys=True,
+            ).encode()
+            preview["revision"] = hmac.digest(self._preview_key, material, "sha256").hex()
+            if not commit:
+                return json_response(preview)
+            revision = payload.get("revision")
+            if (
+                payload.get("intent") != preview["intent"]
+                or not isinstance(revision, str)
+                or not revision.isascii()
+                or not hmac.compare_digest(revision, preview["revision"])
+            ):
+                return error_response("账号、模式或正文已改变，请重新预览确认", status_code=409)
             feed = self.runtime.feed_service(profile_id, client, self._unused_synthetic_dispatch)
-            result = await feed.approve(
-                numeric_id,
-                str(payload.get("edited_text", "")).strip() or None,
-            )
+            result = await feed.approve(numeric_id, text, preview=candidate)
             return json_response({"approved": True, "result": result})
         except (SecurityError, ValueError) as exc:
             return error_response(str(exc), status_code=400)
+        except XiaoheiheApiError as exc:
+            if exc.category == "policy_changed":
+                return error_response(
+                    "账号或发送策略已改变，已保留编辑稿，请重新预览", status_code=409
+                )
+            if exc.category == "rate_limited":
+                delay = max(30, int(exc.retry_after or 0))
+                return error_response(
+                    f"发送限流，已保留编辑稿，请在 {delay} 秒后重新确认", status_code=429
+                )
+            return error_response(f"批准候选失败: {_safe_error(exc)}", status_code=502)
         except Exception as exc:
             return error_response(f"批准候选失败: {_safe_error(exc)}", status_code=502)
 
@@ -381,15 +493,7 @@ class WebApiController:
             return error_response("older_than_hours 必须是整数", status_code=400)
         if not 1 <= hours <= 24 * 365:
             return error_response("older_than_hours 超出范围", status_code=400)
-        count = 0
-        candidates = await self.runtime.repository.list_feed_candidates(status="pending", limit=500)
-        cutoff = time.time() - hours * 3600
-        for candidate in candidates:
-            if float(candidate["created_at"]) < cutoff:
-                changed = await self.runtime.repository.review_feed_candidate(
-                    int(candidate["id"]), "expired"
-                )
-                count += int(changed)
+        count = await self.runtime.repository.expire_candidates(time.time() - hours * 3600)
         return json_response({"rejected": count})
 
     async def logs(self):

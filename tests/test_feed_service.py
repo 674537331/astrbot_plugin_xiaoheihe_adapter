@@ -126,6 +126,7 @@ async def test_feed_filters_do_not_consume_ai_request_quota(repository) -> None:
 
 async def test_candidate_review_dry_run_and_reject(repository) -> None:
     config = copy.deepcopy(DEFAULT_CONFIG)
+    config["proactive_feed"]["enabled"] = True
 
     async def dispatch(notification, metadata):
         raise AssertionError("approve should not dispatch a new model event")
@@ -149,6 +150,7 @@ async def test_candidate_review_dry_run_and_reject(repository) -> None:
 
 async def test_approved_real_send_uses_edited_text(repository) -> None:
     config = copy.deepcopy(DEFAULT_CONFIG)
+    config["proactive_feed"]["enabled"] = True
     config["proactive_feed"]["dry_run"] = False
     client = FakeFeedClient()
 
@@ -174,6 +176,7 @@ async def test_approved_real_send_uses_edited_text(repository) -> None:
 
 async def test_concurrent_candidate_approval_sends_once(repository) -> None:
     config = copy.deepcopy(DEFAULT_CONFIG)
+    config["proactive_feed"]["enabled"] = True
     config["proactive_feed"]["dry_run"] = False
     client = FakeFeedClient()
     release = asyncio.Event()
@@ -259,6 +262,7 @@ async def test_interrupted_candidate_send_recovers_as_unknown(repository) -> Non
 
 async def test_approved_uncertain_send_is_not_approvable_twice(repository) -> None:
     config = copy.deepcopy(DEFAULT_CONFIG)
+    config["proactive_feed"]["enabled"] = True
     config["proactive_feed"]["dry_run"] = False
     client = FakeFeedClient()
 
